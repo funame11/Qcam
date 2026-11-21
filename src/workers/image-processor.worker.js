@@ -35,7 +35,9 @@ import {
 import {
   extractAvifGridTiles,
   muxAvifGrid,
+  packRgbaToRgb24,
   planAvifGrid,
+  unpackRgb24ToRgba,
 } from '../processing/avif-grid-muxer.js';
 
 const DEFAULT_JPEG_QUALITY = 0.96;
@@ -176,22 +178,21 @@ function dispatchTileEncode(portEntry, tile, options) {
   });
 }
 
-async function encodeAvifParallelOrSingle(rgbaInput, width, height, avifQuality) {
+async function encodeAvifParallelOrSingle(pixelInput, width, height, avifQuality, channels = 4) {
+  const pixelView =
+    pixelInput instanceof Uint8Array
+      ? pixelInput
+      : pixelInput instanceof ArrayBuffer
+      ? new Uint8Array(pixelInput)
+      : new Uint8Array(pixelInput.buffer, pixelInput.byteOffset, pixelInput.byteLength);
   const totalWorkers = 1 + tilePorts.length;
   const grid = planAvifGrid(width, height, totalWorkers);
 
   if (grid.cols * grid.rows > 1 && tilePorts.length >= 1) {
     try {
-      const rgbaView =
-        rgbaInput instanceof Uint8Array
-          ? rgbaInput
-          : rgbaInput instanceof ArrayBuffer
-          ? new Uint8Array(rgbaInput)
-          : new Uint8Array(rgbaInput.buffer, rgbaInput.byteOffset, rgbaInput.byteLength);
-
       // Resolve adaptive quality/speed/SharpYUV once against full image dimensions
       const fullOpts = resolveAdaptiveAvifOptions(width, height, { quality: avifQuality });
-      const tiles = extractAvifGridTiles(rgbaView, width, height, grid);
+      const tiles = extractAvifGridTiles(pixelView, width, height, grid, channels);
 
       // Dispatch tiles 1..N-1 to auxiliary workers over direct MessageChannel ports
       // while encoding tile 0 concurrently in this worker.
@@ -229,7 +230,8 @@ async function encodeAvifParallelOrSingle(rgbaInput, width, height, avifQuality)
     }
   }
 
-  const blob = await encodeAvifFromRgba(rgbaInput, width, height, { quality: avifQuality });
+  const rgbaView = channels === 3 ? unpackRgb24ToRgba(pixelView) : pixelView;
+  const blob = await encodeAvifFromRgba(rgbaView, width, height, { quality: avifQuality });
   return { blob, parallelTiles: 1 };
 }
 
@@ -363,6 +365,7 @@ async function encodeWorkerOutput({
   engineBase,
   nativeAvif = null,
   webCodecsAv1 = null,
+  deferWasmAvif = false,
 }) {
   if (format === 'jpeg') {
     const blob = await canvasToEncodedBlob(canvas, JPEG_MIME_TYPE, jpegQuality);
@@ -433,10 +436,12 @@ async function encodeWorkerOutput({
     rgbaPixels = read.data;
     width = read.width;
     height = read.height;
-    // Free intermediate WebGL textures/FBOs & full-resolution canvas before WASM AVIF allocates heap memory
+    // Free intermediate WebGL textures/FBOs before WASM AVIF or RGB24 handoff
     webgl.releaseWorkingBuffers();
-    webgl.canvas.width = 1;
-    webgl.canvas.height = 1;
+    if (!deferWasmAvif) {
+      webgl.canvas.width = 1;
+      webgl.canvas.height = 1;
+    }
   } else {
     const imageData = ctx2d.getImageData(0, 0, canvas.width, canvas.height);
     rgbaPixels = new Uint8Array(
@@ -446,6 +451,21 @@ async function encodeWorkerOutput({
     );
     canvas.width = 1;
     canvas.height = 1;
+  }
+
+  if (deferWasmAvif) {
+    // Losslessly pack opaque RGBA8 -> RGB24 (25% smaller RAM) and hand off to dedicated AVIF encoder pool
+    // so this GPU/WebGL worker immediately starts developing the next rapid-fire shot!
+    const rgb24 = packRgbaToRgb24(rgbaPixels);
+    return {
+      needsAvifEncode: true,
+      pixelBuffer: rgb24.buffer,
+      channels: 3,
+      width,
+      height,
+      avifQuality,
+      engineBase,
+    };
   }
 
   const { blob, parallelTiles } = await encodeAvifParallelOrSingle(
@@ -508,7 +528,7 @@ self.addEventListener('message', async (event) => {
           }
         }, 250);
       }
-      if (!nativeAvif && !webCodecsAv1) {
+      if (!nativeAvif && !webCodecsAv1 && !msg.skipWasmWarmup) {
         getCompiledWasmModule()
           .then((mod) => {
             sharedCompiledWasm = mod;
@@ -525,6 +545,7 @@ self.addEventListener('message', async (event) => {
     const {
       id,
       rgbaBuffer,
+      channels = 4,
       width,
       height,
       avifQuality = AVIF_DEFAULT_OPTIONS.quality,
@@ -535,7 +556,8 @@ self.addEventListener('message', async (event) => {
         rgbaBuffer,
         width,
         height,
-        avifQuality
+        avifQuality,
+        channels
       );
       self.postMessage({
         id,
@@ -576,6 +598,7 @@ self.addEventListener('message', async (event) => {
     maxDimension = null,
     jpegQuality = DEFAULT_JPEG_QUALITY,
     avifQuality = AVIF_DEFAULT_OPTIONS.quality,
+    deferWasmAvif = false,
   } = msg;
   const outputFormat = resolveOutputFormat(msg.outputFormat);
   const stabilizationMode = normalizeStabilizationMode(msg.stabilizationMode);
@@ -760,7 +783,27 @@ self.addEventListener('message', async (event) => {
         engineBase: 'worker-webgl-pro',
         nativeAvif,
         webCodecsAv1,
+        deferWasmAvif,
       });
+
+      if (encoded.needsAvifEncode && encoded.pixelBuffer) {
+        self.postMessage(
+          {
+            id,
+            ok: true,
+            needsAvifEncode: true,
+            pixelBuffer: encoded.pixelBuffer,
+            channels: encoded.channels || 3,
+            width: crop.outWidth,
+            height: crop.outHeight,
+            avifQuality,
+            engineBase: encoded.engineBase || 'worker-webgl-pro',
+            stabilizationInfo,
+          },
+          [encoded.pixelBuffer]
+        );
+        return;
+      }
 
       self.postMessage({
         id,
@@ -824,7 +867,26 @@ self.addEventListener('message', async (event) => {
         engineBase: 'worker-canvas2d',
         nativeAvif,
         webCodecsAv1,
+        deferWasmAvif,
       });
+      if (encoded.needsAvifEncode && encoded.pixelBuffer) {
+        self.postMessage(
+          {
+            id,
+            ok: true,
+            needsAvifEncode: true,
+            pixelBuffer: encoded.pixelBuffer,
+            channels: encoded.channels || 3,
+            width: crop.outWidth,
+            height: crop.outHeight,
+            avifQuality,
+            engineBase: encoded.engineBase || 'worker-canvas2d',
+            stabilizationInfo,
+          },
+          [encoded.pixelBuffer]
+        );
+        return;
+      }
       self.postMessage({
         id,
         ok: true,

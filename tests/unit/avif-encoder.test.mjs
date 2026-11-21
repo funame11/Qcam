@@ -13,9 +13,11 @@ import {
   extractAvifGridTiles,
   muxAv1ObuToAvif,
   muxAvifGrid,
+  packRgbaToRgb24,
   parseAv1SequenceHeaderInfo,
   parseSingleTileAvif,
   planAvifGrid,
+  unpackRgb24ToRgba,
 } from '../../src/processing/avif-grid-muxer.js';
 import avifEncoderFactory from '../../src/vendor/avif/avif_enc.js';
 
@@ -306,4 +308,36 @@ test('parseAv1SequenceHeaderInfo & muxAv1ObuToAvif wrap raw AV1 OBU into a valid
   // Reject invalid arguments safely
   assert.equal(muxAv1ObuToAvif({ obuBytes: new Uint8Array(0), width: 100, height: 100 }), null);
   assert.equal(muxAv1ObuToAvif({ obuBytes: parsed.obu, width: 0, height: 100 }), null);
+});
+
+test('packRgbaToRgb24 / unpackRgb24ToRgba and RGB24 extractAvifGridTiles are 100% bit-exact lossless', () => {
+  const w = 10;
+  const h = 6;
+  const rgba = new Uint8Array(w * h * 4);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const p = (y * w + x) * 4;
+      rgba[p] = (x * 23 + y * 5) & 255;
+      rgba[p + 1] = (y * 37 + 11) & 255;
+      rgba[p + 2] = (x * 13 + 170) & 255;
+      rgba[p + 3] = 255;
+    }
+  }
+
+  const rgb24 = packRgbaToRgb24(rgba);
+  assert.equal(rgb24.byteLength, w * h * 3);
+  const unpacked = unpackRgb24ToRgba(rgb24);
+  assert.deepEqual(unpacked, rgba, 'RGB24 round-trip must be bit-identical for opaque frames');
+
+  const grid = { cols: 2, rows: 2, tileWidth: 6, tileHeight: 4 };
+  const tilesFromRgba = extractAvifGridTiles(rgba, w, h, grid, 4);
+  const tilesFromRgb24 = extractAvifGridTiles(rgb24, w, h, grid, 3);
+  assert.equal(tilesFromRgb24.length, tilesFromRgba.length);
+  for (let i = 0; i < tilesFromRgba.length; i++) {
+    assert.deepEqual(
+      tilesFromRgb24[i].rgba,
+      tilesFromRgba[i].rgba,
+      `Tile ${i} extracted from RGB24 must match RGBA bit-for-bit`
+    );
+  }
 });

@@ -28,6 +28,10 @@ import {
   supportsWebCodecsAv1,
   warmupAvifEncoder,
 } from './avif-encoder.js';
+import {
+  packRgbaToRgb24,
+  unpackRgb24ToRgba,
+} from './avif-grid-muxer.js';
 
 const JPEG_QUALITY = 0.96;
 
@@ -38,9 +42,11 @@ export class ImagePipeline {
   constructor(platform) {
     this.platform = platform;
     this.worker = null;
+    this.avifCoordinator = null;
     this.avifWorkers = [];
     this.mainWebGL = null;
     this.pending = new Map();
+    this.avifPending = new Map();
     this.nextJobId = 1;
     this.maxTextureSize = 4096;
     this.supportsNativeAvif = false;
@@ -50,6 +56,18 @@ export class ImagePipeline {
   }
 
   _terminateAvifWorkers() {
+    for (const [, entry] of this.avifPending) {
+      entry.resolve({ ok: false, error: 'AVIF worker terminated' });
+    }
+    this.avifPending.clear();
+    if (this.avifCoordinator) {
+      try {
+        this.avifCoordinator.terminate();
+      } catch {
+        // ignore
+      }
+      this.avifCoordinator = null;
+    }
     for (const w of this.avifWorkers) {
       try {
         w.terminate();
@@ -61,7 +79,33 @@ export class ImagePipeline {
   }
 
   _initAvifTileWorkers() {
-    if (!this.worker || typeof MessageChannel !== 'function') return;
+    if (!this.worker || typeof Worker !== 'function') return;
+    try {
+      const coordinator = new Worker(
+        new URL('../workers/avif-tile.worker.js', import.meta.url),
+        { type: 'module' }
+      );
+      coordinator.addEventListener('message', (event) => {
+        const data = event.data;
+        if (!data || !this.avifPending.has(data.id)) return;
+        const { resolve } = this.avifPending.get(data.id);
+        this.avifPending.delete(data.id);
+        resolve(data);
+      });
+      coordinator.addEventListener('error', () => {
+        for (const [, entry] of this.avifPending) {
+          entry.resolve({ ok: false, error: 'AVIF coordinator worker error' });
+        }
+        this.avifPending.clear();
+        this._terminateAvifWorkers();
+      });
+      this.avifCoordinator = coordinator;
+    } catch {
+      this.avifCoordinator = null;
+      return;
+    }
+
+    if (typeof MessageChannel !== 'function') return;
     const hwCores =
       typeof navigator !== 'undefined' && Number.isFinite(navigator.hardwareConcurrency)
         ? navigator.hardwareConcurrency
@@ -78,7 +122,7 @@ export class ImagePipeline {
         const channel = new MessageChannel();
         tileWorker.addEventListener('error', () => {
           try {
-            this.worker?.postMessage({ type: 'detach-tile-port', portId });
+            this.avifCoordinator?.postMessage({ type: 'detach-tile-port', portId });
           } catch {
             // ignore
           }
@@ -90,7 +134,7 @@ export class ImagePipeline {
           this.avifWorkers = this.avifWorkers.filter((w) => w !== tileWorker);
         });
         tileWorker.postMessage({ type: 'attach-port', port: channel.port2 }, [channel.port2]);
-        this.worker.postMessage(
+        this.avifCoordinator.postMessage(
           { type: 'attach-tile-port', portId, port: channel.port1 },
           [channel.port1]
         );
@@ -118,8 +162,13 @@ export class ImagePipeline {
           this.supportsNativeAvif = Boolean(data.supportsNativeAvif);
           this.supportsWebCodecsAv1 = Boolean(data.supportsWebCodecsAv1);
           if (this.supportsNativeAvif || this.supportsWebCodecsAv1) {
-            // Native Canvas AVIF or WebCodecs AV1 available -> auxiliary WASM tile workers are unnecessary
+            // Native Canvas AVIF or WebCodecs AV1 available -> dedicated WASM AVIF workers are unnecessary
             this._terminateAvifWorkers();
+          } else {
+            if (!this.avifCoordinator) {
+              this._initAvifTileWorkers();
+            }
+            this.avifCoordinator?.postMessage({ type: 'warmup-coordinator' });
           }
           if (typeof this.onCapabilitiesChange === 'function') {
             this.onCapabilitiesChange(this.getCapabilities());
@@ -140,7 +189,6 @@ export class ImagePipeline {
         this._terminateAvifWorkers();
         this.worker = null;
       });
-      this._initAvifTileWorkers();
     } catch {
       this._terminateAvifWorkers();
       this.worker = null;
@@ -168,7 +216,10 @@ export class ImagePipeline {
 
   warmup() {
     if (this.worker) {
-      this.worker.postMessage({ type: 'warmup' });
+      this.worker.postMessage({
+        type: 'warmup',
+        skipWasmWarmup: true,
+      });
     } else {
       Promise.all([
         supportsNativeCanvasAvif().catch(() => false),
@@ -199,12 +250,57 @@ export class ImagePipeline {
     }
   }
 
-  async _encodeRgbaToAvif({ rgbaPixels, width, height, avifQuality, engineBase }) {
+  async encodeDeferredAvif({
+    pixelBuffer,
+    channels = 3,
+    width,
+    height,
+    avifQuality = AVIF_DEFAULT_OPTIONS.quality,
+    engineBase = 'worker-webgl-pro',
+    stabilizationInfo = null,
+    startTs = performance.now(),
+  }) {
+    const buf =
+      pixelBuffer instanceof ArrayBuffer
+        ? pixelBuffer
+        : pixelBuffer.byteOffset === 0 && pixelBuffer.byteLength === pixelBuffer.buffer.byteLength
+        ? pixelBuffer.buffer
+        : new Uint8Array(pixelBuffer).buffer;
+
+    if (this.avifCoordinator) {
+      const id = this.nextJobId++;
+      const res = await new Promise((resolve) => {
+        this.avifPending.set(id, { resolve });
+        this.avifCoordinator.postMessage(
+          {
+            id,
+            type: 'encode-avif-job',
+            pixelBuffer: buf,
+            channels,
+            width,
+            height,
+            avifQuality,
+            engineBase,
+          },
+          [buf]
+        );
+      });
+      if (res.ok && res.blob) {
+        return {
+          blob: res.blob,
+          width: res.width,
+          height: res.height,
+          format: 'avif',
+          mimeType: AVIF_MIME_TYPE,
+          engine: res.engine,
+          stabilizationInfo,
+          processTimeMs: Math.round(performance.now() - startTs),
+        };
+      }
+      throw new Error(res.error || 'AVIF エンコードに失敗しました。');
+    }
+
     if (this.worker) {
-      const buf =
-        rgbaPixels.byteOffset === 0 && rgbaPixels.byteLength === rgbaPixels.buffer.byteLength
-          ? rgbaPixels.buffer
-          : new Uint8Array(rgbaPixels).buffer;
       const id = this.nextJobId++;
       const res = await new Promise((resolve) => {
         this.pending.set(id, { resolve });
@@ -213,6 +309,7 @@ export class ImagePipeline {
             id,
             type: 'encode-avif',
             rgbaBuffer: buf,
+            channels,
             width,
             height,
             avifQuality,
@@ -229,11 +326,14 @@ export class ImagePipeline {
           format: 'avif',
           mimeType: AVIF_MIME_TYPE,
           engine: res.engine,
+          stabilizationInfo,
+          processTimeMs: Math.round(performance.now() - startTs),
         };
       }
       throw new Error(res.error || 'AVIF エンコードに失敗しました。');
     }
 
+    const rgbaPixels = channels === 3 ? unpackRgb24ToRgba(buf) : new Uint8Array(buf);
     const blob = await encodeAvifFromRgba(rgbaPixels, width, height, { quality: avifQuality });
     return {
       blob,
@@ -242,7 +342,24 @@ export class ImagePipeline {
       format: 'avif',
       mimeType: AVIF_MIME_TYPE,
       engine: `${engineBase}+wasm-avif`,
+      stabilizationInfo,
+      processTimeMs: Math.round(performance.now() - startTs),
     };
+  }
+
+  async _encodeRgbaToAvif({ rgbaPixels, width, height, avifQuality, engineBase }) {
+    const buf =
+      rgbaPixels.byteOffset === 0 && rgbaPixels.byteLength === rgbaPixels.buffer.byteLength
+        ? rgbaPixels.buffer
+        : new Uint8Array(rgbaPixels).buffer;
+    return this.encodeDeferredAvif({
+      pixelBuffer: buf,
+      channels: 4,
+      width,
+      height,
+      avifQuality,
+      engineBase,
+    });
   }
 
   async _encodeMainCanvas({
@@ -257,6 +374,7 @@ export class ImagePipeline {
     engineBase,
     nativeAvif = null,
     webCodecsAv1 = null,
+    allowDeferredAvif = false,
   }) {
     if (format === 'jpeg') {
       const blob = await canvasToEncodedBlob(canvas, JPEG_MIME_TYPE, jpegQuality);
@@ -327,8 +445,10 @@ export class ImagePipeline {
     if (webgl) {
       rgbaPixels = webgl.readRgbaTopDown().data;
       webgl.releaseWorkingBuffers();
-      webgl.canvas.width = 1;
-      webgl.canvas.height = 1;
+      if (!allowDeferredAvif) {
+        webgl.canvas.width = 1;
+        webgl.canvas.height = 1;
+      }
     } else {
       const imageData = ctx2d.getImageData(0, 0, width, height);
       rgbaPixels = new Uint8Array(
@@ -338,6 +458,19 @@ export class ImagePipeline {
       );
       canvas.width = 1;
       canvas.height = 1;
+    }
+
+    if (allowDeferredAvif && this.avifCoordinator) {
+      const rgb24 = packRgbaToRgb24(rgbaPixels);
+      return {
+        needsAvifEncode: true,
+        pixelBuffer: rgb24.buffer,
+        channels: 3,
+        width,
+        height,
+        avifQuality,
+        engineBase,
+      };
     }
 
     return this._encodeRgbaToAvif({
@@ -351,6 +484,9 @@ export class ImagePipeline {
 
   /**
    * Process captured frame(s) and return encoded AVIF (default) or JPEG Blob + metadata.
+   * When `allowDeferredAvif: true` and WASM AVIF fallback runs with a dedicated AVIF coordinator,
+   * returns `{ needsAvifEncode: true, pixelBuffer, ... }` right after GPU development so the caller
+   * can overlap Stage-1 GPU develop of the next shot with Stage-2 background AVIF encoding.
    */
   async process({
     mode = 'hq',
@@ -366,6 +502,7 @@ export class ImagePipeline {
     colorProfile = COLOR_PROFILES.NATURAL,
     jpegQuality = JPEG_QUALITY,
     avifQuality = AVIF_DEFAULT_OPTIONS.quality,
+    allowDeferredAvif = false,
   }) {
     const startTs = performance.now();
     const format = resolveOutputFormat(outputFormat);
@@ -379,6 +516,7 @@ export class ImagePipeline {
     // Try Web Worker first when OffscreenCanvas is available
     if (this.worker && this.platform.supportsOffscreenCanvas) {
       const id = this.nextJobId++;
+      const deferWasmAvif = Boolean(this.avifCoordinator && format === 'avif');
       // Keep bitmaps on main thread when Worker lacks OffscreenCanvas WebGL on single-frame shots;
       // Worker still offloads multi-frame HQ averaging and AVIF WASM encoding.
       if (this.platform.supportsOffscreenWebGL || mode === 'hq') {
@@ -401,6 +539,7 @@ export class ImagePipeline {
               colorProfile: safeColorProfile,
               jpegQuality,
               avifQuality,
+              deferWasmAvif,
             },
             frames
           );
@@ -417,6 +556,24 @@ export class ImagePipeline {
             stabilizationInfo: result.stabilizationInfo || null,
             processTimeMs: Math.round(performance.now() - startTs),
           };
+        }
+
+        if (result.ok && result.needsAvifEncode && result.pixelBuffer) {
+          const deferred = {
+            needsAvifEncode: true,
+            pixelBuffer: result.pixelBuffer,
+            channels: result.channels || 3,
+            width: result.width,
+            height: result.height,
+            avifQuality: result.avifQuality || avifQuality,
+            engineBase: result.engineBase || 'worker-webgl-pro',
+            stabilizationInfo: result.stabilizationInfo || null,
+            startTs,
+          };
+          if (allowDeferredAvif) {
+            return deferred;
+          }
+          return this.encodeDeferredAvif(deferred);
         }
 
         if (result.ok && result.needsMainWebGL && result.averagedBitmap) {
@@ -440,7 +597,15 @@ export class ImagePipeline {
               avifQuality,
               preCropped: true,
               enginePrefix: result.engine,
+              allowDeferredAvif,
             });
+            if (out.needsAvifEncode) {
+              return {
+                ...out,
+                stabilizationInfo: result.stabilizationInfo || out.stabilizationInfo || null,
+                startTs,
+              };
+            }
             return {
               ...out,
               stabilizationInfo: result.stabilizationInfo || out.stabilizationInfo || null,
@@ -474,7 +639,14 @@ export class ImagePipeline {
         jpegQuality,
         avifQuality,
         preCropped: false,
+        allowDeferredAvif,
       });
+      if (out.needsAvifEncode) {
+        return {
+          ...out,
+          startTs,
+        };
+      }
       return {
         ...out,
         processTimeMs: Math.round(performance.now() - startTs),
@@ -508,6 +680,7 @@ export class ImagePipeline {
     avifQuality = AVIF_DEFAULT_OPTIONS.quality,
     preCropped,
     enginePrefix,
+    allowDeferredAvif = false,
   }) {
     const safeStabMode = normalizeStabilizationMode(stabilizationMode);
     const safeColorProfile = normalizeColorProfile(colorProfile);
@@ -716,6 +889,7 @@ export class ImagePipeline {
           engineBase: enginePrefix || 'main-WebGL-pro',
           nativeAvif,
           webCodecsAv1,
+          allowDeferredAvif,
         });
 
         return {
@@ -771,6 +945,7 @@ export class ImagePipeline {
       engineBase: 'canvas2d-fallback',
       nativeAvif,
       webCodecsAv1,
+      allowDeferredAvif,
     });
     return {
       ...encoded,

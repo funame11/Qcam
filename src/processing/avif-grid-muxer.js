@@ -165,12 +165,56 @@ export function planAvifGrid(width, height, workerCount = 1) {
 }
 
 /**
+ * Losslessly pack opaque RGBA8 pixels into RGB24 (dropping constant alpha=255)
+ * to cut queued frame RAM by 25% during multi-shot background AVIF encoding.
+ */
+export function packRgbaToRgb24(rgbaPixels) {
+  const src =
+    rgbaPixels instanceof Uint8Array
+      ? rgbaPixels
+      : rgbaPixels instanceof ArrayBuffer
+      ? new Uint8Array(rgbaPixels)
+      : new Uint8Array(rgbaPixels.buffer, rgbaPixels.byteOffset, rgbaPixels.byteLength);
+  const pixelCount = Math.floor(src.byteLength / 4);
+  const out = new Uint8Array(pixelCount * 3);
+  for (let i = 0, j = 0; i < pixelCount * 4; i += 4, j += 3) {
+    out[j] = src[i];
+    out[j + 1] = src[i + 1];
+    out[j + 2] = src[i + 2];
+  }
+  return out;
+}
+
+/**
+ * Unpack RGB24 pixels back into opaque RGBA8 (alpha=255) for single-tile WASM AVIF encoding.
+ */
+export function unpackRgb24ToRgba(rgbPixels) {
+  const src =
+    rgbPixels instanceof Uint8Array
+      ? rgbPixels
+      : rgbPixels instanceof ArrayBuffer
+      ? new Uint8Array(rgbPixels)
+      : new Uint8Array(rgbPixels.buffer, rgbPixels.byteOffset, rgbPixels.byteLength);
+  const pixelCount = Math.floor(src.byteLength / 3);
+  const out = new Uint8Array(pixelCount * 4);
+  for (let i = 0, j = 0; i < pixelCount * 3; i += 3, j += 4) {
+    out[j] = src[i];
+    out[j + 1] = src[i + 1];
+    out[j + 2] = src[i + 2];
+    out[j + 3] = 255;
+  }
+  return out;
+}
+
+/**
  * Extract row-major RGBA8 tile buffers with edge-clamped padding on right/bottom overhang
  * so AV1 4:2:0 chroma & transform blocks never introduce border ringing.
+ * Accepts either RGBA8 (channels=4) or packed RGB24 (channels=3).
  */
-export function extractAvifGridTiles(rgbaPixels, width, height, grid) {
+export function extractAvifGridTiles(pixels, width, height, grid, channels = 4) {
   const { cols, rows, tileWidth, tileHeight } = grid;
-  const srcStride = width * 4;
+  const ch = channels === 3 ? 3 : 4;
+  const srcStride = width * ch;
   const tileStride = tileWidth * 4;
   const tiles = [];
 
@@ -179,27 +223,56 @@ export function extractAvifGridTiles(rgbaPixels, width, height, grid) {
     for (let c = 0; c < cols; c++) {
       const sx0 = c * tileWidth;
       const copyW = Math.min(tileWidth, width - sx0);
-      const copyBytes = copyW * 4;
       const tileBuf = new Uint8Array(tileStride * tileHeight);
 
-      for (let ty = 0; ty < tileHeight; ty++) {
-        const sy = sy0 + ty < height ? sy0 + ty : height - 1;
-        const srcOff = sy * srcStride + sx0 * 4;
-        const dstOff = ty * tileStride;
-        tileBuf.set(rgbaPixels.subarray(srcOff, srcOff + copyBytes), dstOff);
+      if (ch === 4) {
+        const copyBytes = copyW * 4;
+        for (let ty = 0; ty < tileHeight; ty++) {
+          const sy = sy0 + ty < height ? sy0 + ty : height - 1;
+          const srcOff = sy * srcStride + sx0 * 4;
+          const dstOff = ty * tileStride;
+          tileBuf.set(pixels.subarray(srcOff, srcOff + copyBytes), dstOff);
 
-        if (copyW < tileWidth) {
-          const lastOff = dstOff + copyBytes - 4;
-          const lr = tileBuf[lastOff];
-          const lg = tileBuf[lastOff + 1];
-          const lb = tileBuf[lastOff + 2];
-          const la = tileBuf[lastOff + 3];
-          for (let tx = copyW; tx < tileWidth; tx++) {
-            const p = dstOff + tx * 4;
-            tileBuf[p] = lr;
-            tileBuf[p + 1] = lg;
-            tileBuf[p + 2] = lb;
-            tileBuf[p + 3] = la;
+          if (copyW < tileWidth) {
+            const lastOff = dstOff + copyBytes - 4;
+            const lr = tileBuf[lastOff];
+            const lg = tileBuf[lastOff + 1];
+            const lb = tileBuf[lastOff + 2];
+            const la = tileBuf[lastOff + 3];
+            for (let tx = copyW; tx < tileWidth; tx++) {
+              const p = dstOff + tx * 4;
+              tileBuf[p] = lr;
+              tileBuf[p + 1] = lg;
+              tileBuf[p + 2] = lb;
+              tileBuf[p + 3] = la;
+            }
+          }
+        }
+      } else {
+        for (let ty = 0; ty < tileHeight; ty++) {
+          const sy = sy0 + ty < height ? sy0 + ty : height - 1;
+          let srcOff = sy * srcStride + sx0 * 3;
+          let dstOff = ty * tileStride;
+          for (let tx = 0; tx < copyW; tx++) {
+            tileBuf[dstOff] = pixels[srcOff];
+            tileBuf[dstOff + 1] = pixels[srcOff + 1];
+            tileBuf[dstOff + 2] = pixels[srcOff + 2];
+            tileBuf[dstOff + 3] = 255;
+            srcOff += 3;
+            dstOff += 4;
+          }
+          if (copyW < tileWidth) {
+            const lastOff = dstOff - 4;
+            const lr = tileBuf[lastOff];
+            const lg = tileBuf[lastOff + 1];
+            const lb = tileBuf[lastOff + 2];
+            for (let tx = copyW; tx < tileWidth; tx++) {
+              tileBuf[dstOff] = lr;
+              tileBuf[dstOff + 1] = lg;
+              tileBuf[dstOff + 2] = lb;
+              tileBuf[dstOff + 3] = 255;
+              dstOff += 4;
+            }
           }
         }
       }

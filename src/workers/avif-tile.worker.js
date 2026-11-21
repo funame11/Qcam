@@ -1,17 +1,228 @@
 import {
+  AVIF_DEFAULT_OPTIONS,
+  AVIF_MIME_TYPE,
   encodeAvifBytesFromRgba,
+  encodeAvifFromRgba,
+  getCompiledWasmModule,
+  isValidAvifBytes,
   primeCompiledWasmModule,
+  resolveAdaptiveAvifOptions,
   warmupAvifEncoder,
 } from '../processing/avif-encoder.js';
+import {
+  extractAvifGridTiles,
+  muxAvifGrid,
+  planAvifGrid,
+  unpackRgb24ToRgba,
+} from '../processing/avif-grid-muxer.js';
+
+const tilePorts = [];
+const pendingTileJobs = new Map();
+let nextTileJobId = 1;
+let sharedCompiledWasm = null;
+
+function broadcastWasmWarmupToTilePorts(wasmModule) {
+  if (!wasmModule) return;
+  for (const entry of tilePorts) {
+    try {
+      entry.port.postMessage({ type: 'warmup', wasmModule });
+    } catch {
+      // ignore closed port
+    }
+  }
+}
+
+function attachTilePort(port, portId) {
+  const entry = { portId: portId ?? tilePorts.length + 1, port };
+  port.addEventListener('message', (event) => {
+    const data = event.data;
+    if (!data || data.type !== 'tile-result') return;
+    const pending = pendingTileJobs.get(data.jobId);
+    if (!pending) return;
+    pendingTileJobs.delete(data.jobId);
+    if (data.ok && data.avifBuffer) {
+      pending.resolve(new Uint8Array(data.avifBuffer));
+    } else {
+      pending.reject(new Error(data.error || 'Auxiliary AVIF tile encode failed'));
+    }
+  });
+  port.start();
+  tilePorts.push(entry);
+  if (sharedCompiledWasm) {
+    try {
+      port.postMessage({ type: 'warmup', wasmModule: sharedCompiledWasm });
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function detachTilePort(portId) {
+  const idx = tilePorts.findIndex((e) => e.portId === portId);
+  if (idx >= 0) {
+    const [removed] = tilePorts.splice(idx, 1);
+    try {
+      removed.port.close();
+    } catch {
+      // ignore
+    }
+  }
+  for (const [jobId, pending] of pendingTileJobs) {
+    if (pending.portId === portId) {
+      pendingTileJobs.delete(jobId);
+      pending.reject(new Error('Auxiliary AVIF tile worker crashed'));
+    }
+  }
+}
+
+function dispatchTileEncode(portEntry, tile, options) {
+  return new Promise((resolve, reject) => {
+    const jobId = nextTileJobId++;
+    pendingTileJobs.set(jobId, { resolve, reject, portId: portEntry.portId });
+    try {
+      portEntry.port.postMessage(
+        {
+          type: 'encode-tile',
+          jobId,
+          tileIndex: tile.index,
+          rgbaBuffer: tile.rgba.buffer,
+          width: tile.width,
+          height: tile.height,
+          options,
+        },
+        [tile.rgba.buffer]
+      );
+    } catch (err) {
+      pendingTileJobs.delete(jobId);
+      reject(err);
+    }
+  });
+}
+
+async function encodeAvifParallelOrSingle(pixelInput, width, height, avifQuality, channels = 4) {
+  const pixelView =
+    pixelInput instanceof Uint8Array
+      ? pixelInput
+      : pixelInput instanceof ArrayBuffer
+      ? new Uint8Array(pixelInput)
+      : new Uint8Array(pixelInput.buffer, pixelInput.byteOffset, pixelInput.byteLength);
+  const totalWorkers = 1 + tilePorts.length;
+  const grid = planAvifGrid(width, height, totalWorkers);
+
+  if (grid.cols * grid.rows > 1 && tilePorts.length >= 1) {
+    try {
+      const fullOpts = resolveAdaptiveAvifOptions(width, height, { quality: avifQuality });
+      const tiles = extractAvifGridTiles(pixelView, width, height, grid, channels);
+
+      const tilePromises = new Array(tiles.length);
+      for (let i = 1; i < tiles.length; i++) {
+        const portEntry = tilePorts[(i - 1) % tilePorts.length];
+        tilePromises[i] = dispatchTileEncode(portEntry, tiles[i], fullOpts);
+      }
+      tilePromises[0] = encodeAvifBytesFromRgba(
+        tiles[0].rgba,
+        tiles[0].width,
+        tiles[0].height,
+        fullOpts
+      );
+
+      const tileAvifs = await Promise.all(tilePromises);
+      const muxed = muxAvifGrid({
+        outputWidth: width,
+        outputHeight: height,
+        tileWidth: grid.tileWidth,
+        tileHeight: grid.tileHeight,
+        cols: grid.cols,
+        rows: grid.rows,
+        tileAvifs,
+      });
+
+      if (muxed && isValidAvifBytes(muxed)) {
+        return {
+          blob: new Blob([muxed], { type: AVIF_MIME_TYPE }),
+          parallelTiles: tiles.length,
+        };
+      }
+    } catch {
+      // Fall back cleanly to single-worker AVIF encoding
+    }
+  }
+
+  const rgbaView = channels === 3 ? unpackRgb24ToRgba(pixelView) : pixelView;
+  const blob = await encodeAvifFromRgba(rgbaView, width, height, { quality: avifQuality });
+  return { blob, parallelTiles: 1 };
+}
 
 async function handleMessage(msg, reply) {
   if (!msg) return;
+
+  if (msg.type === 'attach-tile-port' && msg.port) {
+    attachTilePort(msg.port, msg.portId);
+    return;
+  }
+
+  if (msg.type === 'detach-tile-port') {
+    detachTilePort(msg.portId);
+    return;
+  }
+
+  if (msg.type === 'warmup-coordinator') {
+    getCompiledWasmModule()
+      .then((mod) => {
+        sharedCompiledWasm = mod;
+        broadcastWasmWarmupToTilePorts(mod);
+        return warmupAvifEncoder({ forceWasm: true, wasmModule: mod });
+      })
+      .catch(() => {});
+    return;
+  }
 
   if (msg.type === 'warmup') {
     if (msg.wasmModule) {
       primeCompiledWasmModule(msg.wasmModule);
     }
     warmupAvifEncoder({ forceWasm: true }).catch(() => {});
+    return;
+  }
+
+  if (msg.type === 'encode-avif-job') {
+    const {
+      id,
+      pixelBuffer,
+      channels = 4,
+      width,
+      height,
+      avifQuality = AVIF_DEFAULT_OPTIONS.quality,
+      engineBase = 'worker-webgl-pro',
+    } = msg;
+    try {
+      const { blob, parallelTiles } = await encodeAvifParallelOrSingle(
+        pixelBuffer,
+        width,
+        height,
+        avifQuality,
+        channels
+      );
+      reply({
+        id,
+        ok: true,
+        blob,
+        width,
+        height,
+        format: 'avif',
+        mimeType: AVIF_MIME_TYPE,
+        engine:
+          parallelTiles > 1
+            ? `${engineBase}+wasm-avif-grid${parallelTiles}`
+            : `${engineBase}+wasm-avif`,
+      });
+    } catch (err) {
+      reply({
+        id,
+        ok: false,
+        error: err?.message || String(err),
+      });
+    }
     return;
   }
 

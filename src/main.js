@@ -70,8 +70,13 @@ class QcamApp {
     this.isCapturing = false;
     this._bgQueue = [];
     this._isDrainingQueue = false;
+    this._encodeQueue = [];
+    this._isDrainingEncodeQueue = false;
+    this._stagedEncodeBytes = 0;
     this.pendingProcessCount = 0;
-    this.maxPendingJobs = this.platform.isIOS ? 2 : 4;
+    this.maxPendingJobs = this.platform.isIOS ? 10 : 12;
+    this.maxRawBurstQueued = this.platform.isIOS ? 4 : 6;
+    this.maxStagedEncodeBytes = (this.platform.isIOS ? 320 : 512) * 1024 * 1024;
     this.isSwitchingCamera = false;
     this.countdownTimerId = null;
     this.countdownRemaining = 0;
@@ -414,8 +419,15 @@ class QcamApp {
     });
   }
 
+  _isQueueAtCapacity() {
+    if (this.pendingProcessCount >= this.maxPendingJobs) return true;
+    if (this._bgQueue.length >= this.maxRawBurstQueued) return true;
+    if (this._stagedEncodeBytes >= this.maxStagedEncodeBytes) return true;
+    return false;
+  }
+
   _isShutterLocked() {
-    return this.isCapturing || this.pendingProcessCount >= this.maxPendingJobs;
+    return this.isCapturing || this._isQueueAtCapacity();
   }
 
   _syncShutterState() {
@@ -453,6 +465,11 @@ class QcamApp {
       }
       this.pendingProcessCount = Math.max(0, this.pendingProcessCount - 1);
     }
+    while (this._encodeQueue.length > 0) {
+      const entry = this._encodeQueue.shift();
+      this._stagedEncodeBytes = Math.max(0, this._stagedEncodeBytes - (entry?.stagedBytes || 0));
+      this.pendingProcessCount = Math.max(0, this.pendingProcessCount - 1);
+    }
     this._syncShutterState();
   }
 
@@ -465,7 +482,7 @@ class QcamApp {
       return;
     }
 
-    if (this.pendingProcessCount >= this.maxPendingJobs) {
+    if (this._isQueueAtCapacity()) {
       this.ui.showToast('前の写真を保存中です · まもなく撮影できます', { durationMs: 1400 });
       return;
     }
@@ -503,7 +520,7 @@ class QcamApp {
   }
 
   async _captureNow({ fromTimer = false } = {}) {
-    if (this.isCapturing || this.pendingProcessCount >= this.maxPendingJobs) return;
+    if (this.isCapturing || this._isQueueAtCapacity()) return;
     if (!this.camera.stream) {
       this.ui.showToast('カメラが準備できていません');
       return;
@@ -603,8 +620,10 @@ class QcamApp {
     try {
       while (this._bgQueue.length > 0) {
         const job = this._bgQueue.shift();
+        this._syncShutterState();
+        let handedOffToEncode = false;
         try {
-          await this._processQueuedJob(job);
+          handedOffToEncode = await this._processQueuedJob(job);
         } catch (err) {
           for (const frame of job?.frames || []) {
             try {
@@ -615,7 +634,9 @@ class QcamApp {
           }
           this.ui.showToast(`撮影エラー: ${err?.message || '再試行してください'}`);
         } finally {
-          this.pendingProcessCount = Math.max(0, this.pendingProcessCount - 1);
+          if (!handedOffToEncode) {
+            this.pendingProcessCount = Math.max(0, this.pendingProcessCount - 1);
+          }
           this._syncShutterState();
         }
       }
@@ -640,8 +661,49 @@ class QcamApp {
       maxDimension: job.maxDimension,
       stabilizationMode: job.stabilizationMode,
       colorProfile: job.colorProfile,
+      allowDeferredAvif: true,
     });
 
+    if (processed?.needsAvifEncode && processed.pixelBuffer) {
+      // Stage 1 GPU develop completed & freed all 5 raw bitmaps; queue compact RGB24 for Stage 2 AVIF encode
+      const stagedBytes = processed.pixelBuffer.byteLength || 0;
+      this._stagedEncodeBytes += stagedBytes;
+      this._encodeQueue.push({ job, deferred: processed, stagedBytes });
+      this._syncShutterState();
+      this._drainEncodeQueue();
+      return true;
+    }
+
+    this._finalizeProcessedPhoto(job, processed);
+    return false;
+  }
+
+  async _drainEncodeQueue() {
+    if (this._isDrainingEncodeQueue) return;
+    this._isDrainingEncodeQueue = true;
+    try {
+      while (this._encodeQueue.length > 0) {
+        const entry = this._encodeQueue.shift();
+        try {
+          const processed = await this.pipeline.encodeDeferredAvif(entry.deferred);
+          this._finalizeProcessedPhoto(entry.job, processed);
+        } catch (err) {
+          this.ui.showToast(`撮影エラー: ${err?.message || '再試行してください'}`);
+        } finally {
+          this._stagedEncodeBytes = Math.max(0, this._stagedEncodeBytes - (entry.stagedBytes || 0));
+          this.pendingProcessCount = Math.max(0, this.pendingProcessCount - 1);
+          this._syncShutterState();
+        }
+      }
+    } finally {
+      this._isDrainingEncodeQueue = false;
+      if (this._encodeQueue.length > 0) {
+        this._drainEncodeQueue();
+      }
+    }
+  }
+
+  _finalizeProcessedPhoto(job, processed) {
     const totalTimeMs = Math.round(performance.now() - job.totalStart);
     this.lastProcessEngine = processed.engine;
     this.lastCaptureTimeMs = totalTimeMs;
@@ -687,7 +749,7 @@ class QcamApp {
       totalTimeMs,
       actualFormat,
       formatLabel,
-      isRapidFire: this.isCapturing || this._bgQueue.length > 0,
+      isRapidFire: this.isCapturing || this.pendingProcessCount > 1,
     });
   }
 
@@ -750,7 +812,7 @@ class QcamApp {
             this.lastSavedInfo.method = shareRes.reason || shareRes.method;
           }
           // If user already started another shot while waiting on share rejection, avoid interrupting viewfinder
-          if (this.isCapturing || this._bgQueue.length > 0) {
+          if (this.isCapturing || this.pendingProcessCount > 0) {
             this.ui.showToast(
               actualFormat === 'avif'
                 ? `AVIF 撮影完了 (${totalTimeMs}ms) · タップで「ファイルに保存 / プレビュー」`
