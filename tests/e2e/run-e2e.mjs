@@ -2533,9 +2533,9 @@ async function main() {
     assert.equal(rapidDownloads.length, 2, 'Both rapid-fire shots must auto-download');
     await rapidContext.close();
 
-    // Part B: iOS Safari 5-shot continuous shooting (no WebCodecs -> 2-stage GPU develop -> RGB24 -> WASM AVIF coordinator)
-    // Verifies users can shoot 5+ photos continuously on iOS without locking after 2 shots.
-    console.log('[e2e] checking iOS 5-shot continuous burst through 2-stage RGB24 -> WASM AVIF pipeline');
+    // Part B: iOS Safari 3-shot continuous shooting cap (no WebCodecs -> 2-stage GPU develop -> RGB24 -> WASM AVIF coordinator)
+    // Verifies users can shoot 3 photos continuously on iOS, locks at 3 until one finishes, then unlocks again.
+    console.log('[e2e] checking iOS 3-shot continuous burst cap through 2-stage RGB24 -> WASM AVIF pipeline');
     const iosBurstContext = await browser.newContext({
       viewport: { width: 390, height: 844 },
       hasTouch: true,
@@ -2562,7 +2562,7 @@ async function main() {
     });
 
     await iosBurstPage.addInitScript(() => {
-      // Use a lightweight 640x480 stream so 5 full WASM AVIF encodes finish quickly in CI
+      // Use a lightweight 640x480 stream so 3 full WASM AVIF encodes finish quickly in CI
       navigator.mediaDevices.getUserMedia = async () => {
         const c = document.createElement('canvas');
         c.width = 640;
@@ -2601,7 +2601,7 @@ async function main() {
       { timeout: 12000 }
     );
 
-    // Gate Stage-2 encodeDeferredAvif on shot #1 so we deterministically fire 5 consecutive shots
+    // Gate Stage-2 encodeDeferredAvif on shot #1 so we deterministically fire 3 consecutive shots
     // while Stage-1 GPU develop runs freely and hands off compact RGB24 buffers to Stage-2.
     await iosBurstPage.evaluate(() => {
       const app = window.__QCAM__;
@@ -2621,7 +2621,7 @@ async function main() {
       };
     });
 
-    for (let shot = 1; shot <= 5; shot += 1) {
+    for (let shot = 1; shot <= 3; shot += 1) {
       await iosBurstPage.waitForFunction(
         () => !document.getElementById('btn-shutter').disabled && !window.__QCAM__.isCapturing,
         { timeout: 6000 }
@@ -2636,31 +2636,36 @@ async function main() {
       );
     }
 
-    // Wait for Stage-1 GPU develop to finish draining all 5 raw bursts into compact RGB24 Stage-2 queue
+    // Wait for Stage-1 GPU develop to finish draining all 3 raw bursts into compact RGB24 Stage-2 queue
     await iosBurstPage.waitForFunction(
-      () => window.__QCAM__._bgQueue.length === 0 && window.__QCAM__._encodeQueue.length >= 3,
+      () => window.__QCAM__._bgQueue.length === 0 && window.__QCAM__._encodeQueue.length >= 1,
       { timeout: 12000 }
     );
 
-    const iosMid5 = await iosBurstPage.evaluate(() => ({
-      pending: window.__QCAM__.pendingProcessCount,
-      maxPending: window.__QCAM__.maxPendingJobs,
-      rawBurstQueued: window.__QCAM__._bgQueue.length,
-      encodeQueued: window.__QCAM__._encodeQueue.length,
-      stagedBytes: window.__QCAM__._stagedEncodeBytes,
-      shutterDisabled: document.getElementById('btn-shutter').disabled,
-      badgeText: document.getElementById('thumb-processing-count').textContent.trim(),
-    }));
-    assert.equal(iosMid5.pending, 5, 'Should hold 5 pending rapid-fire shots on iOS');
-    assert.ok(iosMid5.maxPending >= 8, `Expected iOS maxPendingJobs >= 8, got ${iosMid5.maxPending}`);
-    assert.equal(iosMid5.rawBurstQueued, 0, 'Stage-1 GPU develop should release raw burst bitmaps promptly');
-    assert.ok(iosMid5.stagedBytes > 0, 'Compact RGB24 buffers should be tracked in Stage-2 queue');
-    assert.equal(iosMid5.shutterDisabled, false, 'Shutter must stay unlocked even at 5 queued shots on iOS');
-    assert.equal(iosMid5.badgeText, '5');
+    // Attempt a 4th shot via handleShutter() while 3 are still pending — must be blocked!
+    const iosMid3 = await iosBurstPage.evaluate(() => {
+      window.__QCAM__.handleShutter();
+      return {
+        pending: window.__QCAM__.pendingProcessCount,
+        maxPending: window.__QCAM__.maxPendingJobs,
+        rawBurstQueued: window.__QCAM__._bgQueue.length,
+        stagedBytes: window.__QCAM__._stagedEncodeBytes,
+        shutterDisabled: document.getElementById('btn-shutter').disabled,
+        badgeText: document.getElementById('thumb-processing-count').textContent.trim(),
+        toastText: document.getElementById('save-toast').textContent,
+      };
+    });
+    assert.equal(iosMid3.pending, 3, 'Should hold exactly 3 pending rapid-fire shots and reject 4th');
+    assert.equal(iosMid3.maxPending, 3, `Expected maxPendingJobs === 3, got ${iosMid3.maxPending}`);
+    assert.equal(iosMid3.rawBurstQueued, 0, 'Stage-1 GPU develop should release raw burst bitmaps promptly');
+    assert.ok(iosMid3.stagedBytes > 0, 'Compact RGB24 buffers should be tracked in Stage-2 queue');
+    assert.equal(iosMid3.shutterDisabled, true, 'Shutter must lock when 3 continuous shots are pending');
+    assert.equal(iosMid3.badgeText, '3');
+    assert.ok(iosMid3.toastText.includes('3枚'), `Expected 3-shot limit toast, got ${iosMid3.toastText}`);
 
     await iosBurstPage.evaluate(() => window.__RELEASE_IOS_BURST__());
     await iosBurstPage.waitForFunction(
-      () => window.__QCAM__.photos.length === 5 && window.__QCAM__.pendingProcessCount === 0,
+      () => window.__QCAM__.photos.length === 3 && window.__QCAM__.pendingProcessCount === 0,
       { timeout: 30000 }
     );
     const iosBurstFinal = await iosBurstPage.evaluate(async () => {
@@ -2677,17 +2682,19 @@ async function main() {
         stagedBytesLeft: window.__QCAM__._stagedEncodeBytes,
         filenames: photos.map((p) => p.filename),
         engines: photos.map((p) => p.engine),
+        shutterDisabled: document.getElementById('btn-shutter').disabled,
         spinnerHidden: document.getElementById('thumb-processing').hidden,
         decodedOk,
       };
     });
-    assert.equal(iosBurstFinal.count, 5);
-    assert.equal(iosBurstFinal.deferredCount, 5, 'All 5 iOS WASM AVIF shots should run via Stage-2 coordinator');
+    assert.equal(iosBurstFinal.count, 3);
+    assert.equal(iosBurstFinal.deferredCount, 3, 'All 3 iOS WASM AVIF shots should run via Stage-2 coordinator');
     assert.equal(iosBurstFinal.stagedBytesLeft, 0, 'All staged RGB24 bytes must be accounted and released');
+    assert.equal(iosBurstFinal.shutterDisabled, false, 'Shutter must unlock once queued shots finish');
     assert.equal(iosBurstFinal.spinnerHidden, true);
-    assert.equal(new Set(iosBurstFinal.filenames).size, 5, 'All 5 rapid-fire filenames must be unique');
+    assert.equal(new Set(iosBurstFinal.filenames).size, 3, 'All 3 rapid-fire filenames must be unique');
     assert.ok(iosBurstFinal.engines.every((e) => e.includes('wasm-avif')), `Expected wasm-avif engines, got ${iosBurstFinal.engines}`);
-    assert.deepEqual(iosBurstFinal.decodedOk, [true, true, true, true, true]);
+    assert.deepEqual(iosBurstFinal.decodedOk, [true, true, true]);
     await iosBurstContext.close();
 
     assert.deepEqual(consoleErrors, [], `Console errors encountered: ${consoleErrors.join('; ')}`);

@@ -74,8 +74,8 @@ class QcamApp {
     this._isDrainingEncodeQueue = false;
     this._stagedEncodeBytes = 0;
     this.pendingProcessCount = 0;
-    this.maxPendingJobs = this.platform.isIOS ? 10 : 12;
-    this.maxRawBurstQueued = this.platform.isIOS ? 4 : 6;
+    this.maxPendingJobs = 3;
+    this.maxRawBurstQueued = 3;
     this.maxStagedEncodeBytes = (this.platform.isIOS ? 320 : 512) * 1024 * 1024;
     this.isSwitchingCamera = false;
     this.countdownTimerId = null;
@@ -483,7 +483,7 @@ class QcamApp {
     }
 
     if (this._isQueueAtCapacity()) {
-      this.ui.showToast('前の写真を保存中です · まもなく撮影できます', { durationMs: 1400 });
+      this.ui.showToast('3枚処理中です · 完了後に次の撮影ができます', { durationMs: 1400 });
       return;
     }
 
