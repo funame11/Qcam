@@ -10,7 +10,9 @@ import {
   resolveOutputFormat,
 } from '../../src/processing/avif-encoder.js';
 import {
+  extractAvifGridTile,
   extractAvifGridTiles,
+  muxAv1ObusToAvifGrid,
   muxAv1ObuToAvif,
   muxAvifGrid,
   packRgbaToRgb24,
@@ -47,8 +49,8 @@ test('resolveOutputFormat defaults to avif and honors explicit jpeg', () => {
 });
 
 test('normalizeAvifOptions applies Qcam Pro SharpYUV defaults and clamps quality/speed', () => {
-  assert.equal(AVIF_DEFAULT_OPTIONS.quality, 86);
-  assert.equal(AVIF_DEFAULT_OPTIONS.speed, 8);
+  assert.equal(AVIF_DEFAULT_OPTIONS.quality, 88);
+  assert.equal(AVIF_DEFAULT_OPTIONS.speed, 9);
   assert.equal(AVIF_DEFAULT_OPTIONS.subsample, 1);
   assert.equal(AVIF_DEFAULT_OPTIONS.enableSharpYUV, true);
   assert.equal(AVIF_DEFAULT_OPTIONS.chromaDeltaQ, true);
@@ -65,13 +67,13 @@ test('normalizeAvifOptions applies Qcam Pro SharpYUV defaults and clamps quality
   assert.equal(clamped.speed, 0);
 
   const smallOpts = resolveAdaptiveAvifOptions(1600, 1200);
-  assert.equal(smallOpts.quality, 86);
-  assert.equal(smallOpts.speed, 7);
+  assert.equal(smallOpts.quality, 88);
+  assert.equal(smallOpts.speed, 9);
   assert.equal(smallOpts.enableSharpYUV, true);
 
   const largeOpts = resolveAdaptiveAvifOptions(4032, 3024);
-  assert.equal(largeOpts.quality, 86);
-  assert.equal(largeOpts.speed, 8);
+  assert.equal(largeOpts.quality, 88);
+  assert.equal(largeOpts.speed, 9);
   assert.equal(largeOpts.enableSharpYUV, false);
 });
 
@@ -340,4 +342,123 @@ test('packRgbaToRgb24 / unpackRgb24ToRgba and RGB24 extractAvifGridTiles are 100
       `Tile ${i} extracted from RGB24 must match RGBA bit-for-bit`
     );
   }
+});
+
+test('planAvifGrid workStealing mode plans finer 64px-aligned tiles for load balancing', () => {
+  const g12 = planAvifGrid(4032, 3024, 6, { workStealing: true });
+  assert.equal(g12.cols, 4);
+  assert.equal(g12.rows, 3);
+  assert.equal(g12.tileWidth % 64, 0);
+  assert.equal(g12.tileHeight % 64, 0);
+  assert.ok(g12.tileWidth * g12.cols >= 4032 && g12.tileWidth * (g12.cols - 1) < 4032);
+  assert.ok(g12.tileHeight * g12.rows >= 3024 && g12.tileHeight * (g12.rows - 1) < 3024);
+
+  const g12Portrait = planAvifGrid(3024, 4032, 4, { workStealing: true });
+  assert.equal(g12Portrait.cols, 3);
+  assert.equal(g12Portrait.rows, 4);
+  assert.equal(g12Portrait.tileWidth % 64, 0);
+  assert.equal(g12Portrait.tileHeight % 64, 0);
+
+  const gMed = planAvifGrid(2048, 1536, 4, { workStealing: true });
+  assert.equal(gMed.cols, 3);
+  assert.equal(gMed.rows, 2);
+
+  const gSmall = planAvifGrid(1280, 960, 4, { workStealing: true });
+  assert.equal(gSmall.cols, 2);
+  assert.equal(gSmall.rows, 2);
+});
+
+test('extractAvifGridTile matches extractAvifGridTiles bit-for-bit for RGBA and RGB24', () => {
+  const w = 13;
+  const h = 9;
+  const rgba = new Uint8Array(w * h * 4);
+  for (let i = 0; i < w * h; i++) {
+    rgba[i * 4] = (i * 17) & 255;
+    rgba[i * 4 + 1] = (i * 31 + 7) & 255;
+    rgba[i * 4 + 2] = (i * 53 + 19) & 255;
+    rgba[i * 4 + 3] = 255;
+  }
+  const rgb24 = packRgbaToRgb24(rgba);
+  const grid = { cols: 3, rows: 2, tileWidth: 6, tileHeight: 6 };
+  const batchRgba = extractAvifGridTiles(rgba, w, h, grid, 4);
+  for (let r = 0; r < grid.rows; r++) {
+    for (let c = 0; c < grid.cols; c++) {
+      const idx = r * grid.cols + c;
+      const singleRgba = extractAvifGridTile(rgba, w, h, grid, c, r, 4);
+      const singleRgb24 = extractAvifGridTile(rgb24, w, h, grid, c, r, 3);
+      assert.deepEqual(singleRgba.rgba, batchRgba[idx].rgba);
+      assert.deepEqual(singleRgb24.rgba, batchRgba[idx].rgba);
+    }
+  }
+});
+
+test('muxAv1ObusToAvifGrid muxes raw AV1 keyframe OBUs directly into a valid AVIF Grid container', async () => {
+  const wasmPath = path.resolve(
+    import.meta.dirname,
+    '..',
+    '..',
+    'src',
+    'vendor',
+    'avif',
+    'avif_enc.wasm'
+  );
+  const wasmBinary = fs.readFileSync(wasmPath);
+  const mod = await avifEncoderFactory({ noInitialRun: true, wasmBinary });
+
+  const w = 800;
+  const h = 600;
+  const rgba = new Uint8Array(w * h * 4);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const p = (y * w + x) * 4;
+      rgba[p] = (x * 255) / w;
+      rgba[p + 1] = (y * 255) / h;
+      rgba[p + 2] = 128;
+      rgba[p + 3] = 255;
+    }
+  }
+  const grid = planAvifGrid(w, h, 2);
+  const tiles = extractAvifGridTiles(rgba, w, h, grid);
+  const opts = resolveAdaptiveAvifOptions(w, h, { quality: 88 });
+  const tileObus = tiles.map((t) => {
+    const avif = new Uint8Array(mod.encode(t.rgba, t.width, t.height, opts));
+    const parsed = parseSingleTileAvif(avif);
+    assert.ok(parsed && parsed.obu.byteLength > 0);
+    return parsed.obu;
+  });
+
+  const seqInfo = parseAv1SequenceHeaderInfo(tileObus[0]);
+  const muxed = muxAv1ObusToAvifGrid({
+    outputWidth: w,
+    outputHeight: h,
+    tileWidth: grid.tileWidth,
+    tileHeight: grid.tileHeight,
+    cols: grid.cols,
+    rows: grid.rows,
+    tileObus,
+    profile: seqInfo.seqProfile,
+    levelIdx: seqInfo.seqLevelIdx0,
+    chromaSubsampling: '420',
+  });
+
+  assert.ok(muxed instanceof Uint8Array);
+  assert.equal(isValidAvifBytes(muxed), true);
+  assert.equal(String.fromCharCode(...muxed.slice(4, 12)), 'ftypavif');
+  const ascii = String.fromCharCode(...muxed.slice(0, Math.min(muxed.length, 600)));
+  assert.ok(ascii.includes('grid'), 'Direct OBU Grid AVIF must declare grid derived item');
+  assert.ok(ascii.includes('dimg'), 'Direct OBU Grid AVIF must link tiles via dimg');
+
+  // Invalid counts / empty OBUs must return null safely
+  assert.equal(
+    muxAv1ObusToAvifGrid({
+      outputWidth: w,
+      outputHeight: h,
+      tileWidth: grid.tileWidth,
+      tileHeight: grid.tileHeight,
+      cols: grid.cols,
+      rows: grid.rows,
+      tileObus: [tileObus[0]],
+    }),
+    null
+  );
 });

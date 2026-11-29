@@ -462,6 +462,18 @@ export const DENOISE_FRAGMENT_SHADER = `
 
   ${COMMON_HDR_GLSL}
 
+  vec3 hdrTexelToSqrtYCoCg(vec4 texel) {
+    #ifdef USE_PACKED_HDR
+      vec3 p = clamp(texel.rgb, 0.0, 1.0) * 1.11803398875;
+      float Y  = 0.25 * (p.r + 2.0 * p.g + p.b);
+      float Co = 0.5  * (p.r - p.b);
+      float Cg = 0.25 * (-p.r + 2.0 * p.g - p.b);
+      return vec3(Y, Co, Cg);
+    #else
+      return linToSqrtYCoCg(decodeHdr(texel).rgb);
+    #endif
+  }
+
   void accumDenoiseTap(
     vec2 offsetPx,
     float spatialW,
@@ -476,7 +488,7 @@ export const DENOISE_FRAGMENT_SHADER = `
     inout float wSumC
   ) {
     vec2 uv = clamp(vTexCoord + offsetPx * uTexelSize, 0.0, 1.0);
-    vec3 ycN = linToSqrtYCoCg(decodeHdr(texture2D(uHdrTex, uv)).rgb);
+    vec3 ycN = hdrTexelToSqrtYCoCg(texture2D(uHdrTex, uv));
     float dY = ycN.x - yc0.x;
     vec2 dC = ycN.yz - yc0.yz;
     float dY2 = dY * dY;
@@ -512,7 +524,7 @@ export const DENOISE_FRAGMENT_SHADER = `
     float invChromaVar = 1.0 / (2.0 * chromaSigma * chromaSigma);
     float invGuideVar = 1.0 / max(2.0 * 0.022 * 0.022 + 0.35 * lumaSigma * lumaSigma, 1e-5);
 
-    vec3 yc0 = linToSqrtYCoCg(centerLin);
+    vec3 yc0 = hdrTexelToSqrtYCoCg(rawCenter);
     float sumY = yc0.x;
     float wSumY = 1.0;
     vec2 sumC = yc0.yz;

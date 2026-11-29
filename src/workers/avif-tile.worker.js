@@ -10,7 +10,7 @@ import {
   warmupAvifEncoder,
 } from '../processing/avif-encoder.js';
 import {
-  extractAvifGridTiles,
+  extractAvifGridTile,
   muxAvifGrid,
   planAvifGrid,
   unpackRgb24ToRgba,
@@ -99,6 +99,10 @@ function dispatchTileEncode(portEntry, tile, options) {
   });
 }
 
+function yieldMacrotask() {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
 async function encodeAvifParallelOrSingle(pixelInput, width, height, avifQuality, channels = 4) {
   const pixelView =
     pixelInput instanceof Uint8Array
@@ -106,27 +110,69 @@ async function encodeAvifParallelOrSingle(pixelInput, width, height, avifQuality
       : pixelInput instanceof ArrayBuffer
       ? new Uint8Array(pixelInput)
       : new Uint8Array(pixelInput.buffer, pixelInput.byteOffset, pixelInput.byteLength);
-  const totalWorkers = 1 + tilePorts.length;
-  const grid = planAvifGrid(width, height, totalWorkers);
+  const coordinatorParticipates = tilePorts.length < 4;
+  const totalWorkers = coordinatorParticipates ? 1 + tilePorts.length : tilePorts.length;
+  const grid = planAvifGrid(width, height, totalWorkers, { workStealing: true });
+  const totalTiles = grid.cols * grid.rows;
 
-  if (grid.cols * grid.rows > 1 && tilePorts.length >= 1) {
+  if (totalTiles > 1 && tilePorts.length >= 1) {
     try {
       const fullOpts = resolveAdaptiveAvifOptions(width, height, { quality: avifQuality });
-      const tiles = extractAvifGridTiles(pixelView, width, height, grid, channels);
+      const tileAvifs = new Array(totalTiles);
+      const activePorts = tilePorts.slice();
+      let nextTileIdx = 0;
+      let aborted = false;
 
-      const tilePromises = new Array(tiles.length);
-      for (let i = 1; i < tiles.length; i++) {
-        const portEntry = tilePorts[(i - 1) % tilePorts.length];
-        tilePromises[i] = dispatchTileEncode(portEntry, tiles[i], fullOpts);
+      const claimNextTile = () => {
+        if (aborted || nextTileIdx >= totalTiles) return null;
+        const idx = nextTileIdx++;
+        const row = Math.floor(idx / grid.cols);
+        const col = idx % grid.cols;
+        return extractAvifGridTile(pixelView, width, height, grid, col, row, channels);
+      };
+
+      // Each auxiliary worker pulls tiles dynamically (work-stealing) so fast P-cores naturally
+      // encode more tiles than slower E-cores, eliminating big.LITTLE tail latency.
+      const auxLoops = activePorts.map(async (portEntry) => {
+        while (!aborted) {
+          const tile = claimNextTile();
+          if (!tile) break;
+          const encoded = await dispatchTileEncode(portEntry, tile, fullOpts);
+          tileAvifs[tile.index] = encoded;
+        }
+      });
+
+      // On 2-3 core devices, coordinator also encodes tiles (yielding between tiles);
+      // on 4+ core devices, dedicated auxiliary workers saturate all cores while coordinator
+      // stays 100% non-blocking for immediate (<1ms) work-stealing dispatch.
+      const loops = [...auxLoops];
+      if (coordinatorParticipates) {
+        loops.push(
+          (async () => {
+            while (!aborted && nextTileIdx < totalTiles) {
+              const tile = claimNextTile();
+              if (!tile) break;
+              tileAvifs[tile.index] = await encodeAvifBytesFromRgba(
+                tile.rgba,
+                tile.width,
+                tile.height,
+                fullOpts
+              );
+              if (nextTileIdx < totalTiles) {
+                await yieldMacrotask();
+              }
+            }
+          })()
+        );
       }
-      tilePromises[0] = encodeAvifBytesFromRgba(
-        tiles[0].rgba,
-        tiles[0].width,
-        tiles[0].height,
-        fullOpts
-      );
 
-      const tileAvifs = await Promise.all(tilePromises);
+      try {
+        await Promise.all(loops);
+      } catch (err) {
+        aborted = true;
+        throw err;
+      }
+
       const muxed = muxAvifGrid({
         outputWidth: width,
         outputHeight: height,
@@ -140,7 +186,7 @@ async function encodeAvifParallelOrSingle(pixelInput, width, height, avifQuality
       if (muxed && isValidAvifBytes(muxed)) {
         return {
           blob: new Blob([muxed], { type: AVIF_MIME_TYPE }),
-          parallelTiles: tiles.length,
+          parallelTiles: totalTiles,
         };
       }
     } catch {

@@ -81,6 +81,7 @@ export class CameraController {
     this._sharpnessCanvas = null;
     this._sharpnessCtx = null;
     this._lastVideoFrameMeta = null;
+    this._preCaptureSession = null;
 
     this.video?.addEventListener?.('resize', () => {
       if (
@@ -1155,22 +1156,162 @@ export class CameraController {
   }
 
   /**
+   * Cancel any active pointerdown pre-capture burst and immediately release un-transferred bitmaps.
+   */
+  cancelPreCaptureBurst() {
+    const session = this._preCaptureSession;
+    if (!session) return;
+    this._preCaptureSession = null;
+    if (session.autoCancelTimer) {
+      clearTimeout(session.autoCancelTimer);
+      session.autoCancelTimer = null;
+    }
+    session.cancelled = true;
+    for (const bmp of session.frames) {
+      try {
+        bmp?.close?.();
+      } catch {
+        // ignore
+      }
+    }
+    session.frames.length = 0;
+    try {
+      session.onCancel?.();
+    } catch {
+      // ignore
+    }
+  }
+
+  /**
+   * Begin capturing burst frames immediately on shutter pointerdown (70-130ms before click),
+   * optionally streaming each frame straight to the GPU Worker as it arrives.
+   * Auto-expires after 650ms if click does not fire so zero RAM or idle battery is consumed.
+   */
+  startPreCaptureBurst(
+    frameCount = 4,
+    targetDurationMs = 180,
+    {
+      stabilizationMode = STABILIZATION_MODES.HIGH,
+      onFrame = null,
+      onCancel = null,
+      meta = null,
+    } = {}
+  ) {
+    if (!this.stream || this.video.readyState < 2) return null;
+    this.cancelPreCaptureBurst();
+
+    const mode = normalizeStabilizationMode(stabilizationMode);
+    const keepCount = Math.max(1, frameCount);
+    const captureCount =
+      mode === STABILIZATION_MODES.HIGH && keepCount === 4 ? 5 : keepCount;
+    const maxWaitMs = Math.max(24, Math.min(36, Math.floor(targetDurationMs / captureCount)));
+    const minWaitMs = 8;
+
+    const session = {
+      startedAt: performance.now(),
+      stabilizationMode: mode,
+      frameCount: keepCount,
+      captureCount,
+      frames: [],
+      streamedCount: 0,
+      width: this.video.videoWidth || 0,
+      height: this.video.videoHeight || 0,
+      cancelled: false,
+      onCancel,
+      meta,
+      autoCancelTimer: null,
+      promise: null,
+    };
+
+    this._preCaptureSession = session;
+    session.autoCancelTimer = setTimeout(() => {
+      if (this._preCaptureSession === session) {
+        this.cancelPreCaptureBurst();
+      }
+    }, 650);
+
+    session.promise = (async () => {
+      this._lastVideoFrameMeta = null;
+      for (let i = 0; i < captureCount; i++) {
+        if (session.cancelled) break;
+        if (i > 0) {
+          await this._waitNextFrameOrInterval(maxWaitMs, minWaitMs, i === 1);
+          if (session.cancelled) break;
+        }
+        const bitmap = await this._grabStreamBitmap();
+        if (session.cancelled) {
+          try {
+            bitmap?.close?.();
+          } catch {
+            // ignore
+          }
+          break;
+        }
+        if (!session.width && bitmap?.width) session.width = bitmap.width;
+        if (!session.height && bitmap?.height) session.height = bitmap.height;
+        if (typeof onFrame === 'function' && onFrame(bitmap, i)) {
+          session.streamedCount += 1;
+        } else {
+          session.frames.push(bitmap);
+        }
+      }
+      return {
+        sourceType: 'burstStream',
+        frames: session.frames,
+        streamedCount: session.streamedCount,
+        width: session.width || this.video.videoWidth,
+        height: session.height || this.video.videoHeight,
+        capturedCount: session.streamedCount + session.frames.length,
+        meta: session.meta,
+      };
+    })();
+
+    return session;
+  }
+
+  /**
+   * Adopt an in-flight pointerdown pre-capture burst if fresh and matching the requested mode.
+   */
+  async consumePreCaptureBurst({ stabilizationMode = STABILIZATION_MODES.HIGH, frameCount = 4 } = {}) {
+    const session = this._preCaptureSession;
+    if (!session || session.cancelled) return null;
+    const mode = normalizeStabilizationMode(stabilizationMode);
+    const ageMs = performance.now() - session.startedAt;
+    if (session.stabilizationMode !== mode || session.frameCount !== frameCount || ageMs > 550) {
+      this.cancelPreCaptureBurst();
+      return null;
+    }
+    this._preCaptureSession = null;
+    if (session.autoCancelTimer) {
+      clearTimeout(session.autoCancelTimer);
+      session.autoCancelTimer = null;
+    }
+    const result = await session.promise;
+    if (result.capturedCount <= 0) return null;
+    return result;
+  }
+
+  /**
    * Capture N frames consecutively as fast as distinct camera frames arrive.
    * In 'high' stabilization mode, captures 5 rapid frames and defers best-4 selection
    * to the Worker's higher-resolution 560px alignBitmapBurst pass (zero main-thread readback).
+   * Optionally streams each frame via `onFrame(bitmap, index)` as soon as it arrives.
    */
   async captureBurstFrames(
     frameCount = 4,
-    targetDurationMs = 220,
-    { stabilizationMode = STABILIZATION_MODES.HIGH } = {}
+    targetDurationMs = 180,
+    { stabilizationMode = STABILIZATION_MODES.HIGH, onFrame = null } = {}
   ) {
     const mode = normalizeStabilizationMode(stabilizationMode);
     const keepCount = Math.max(1, frameCount);
     const captureCount =
       mode === STABILIZATION_MODES.HIGH && keepCount === 4 ? 5 : keepCount;
-    const maxWaitMs = Math.max(28, Math.floor(targetDurationMs / captureCount));
+    const maxWaitMs = Math.max(24, Math.min(36, Math.floor(targetDurationMs / captureCount)));
     const minWaitMs = 8;
     const frames = [];
+    let streamedCount = 0;
+    let width = this.video.videoWidth || 0;
+    let height = this.video.videoHeight || 0;
 
     this._lastVideoFrameMeta = null;
 
@@ -1179,15 +1320,22 @@ export class CameraController {
         await this._waitNextFrameOrInterval(maxWaitMs, minWaitMs, i === 1);
       }
       const bitmap = await this._grabStreamBitmap();
-      frames.push(bitmap);
+      if (!width && bitmap?.width) width = bitmap.width;
+      if (!height && bitmap?.height) height = bitmap.height;
+      if (typeof onFrame === 'function' && onFrame(bitmap, i)) {
+        streamedCount += 1;
+      } else {
+        frames.push(bitmap);
+      }
     }
 
     return {
       sourceType: 'burstStream',
       frames,
-      width: frames[0]?.width || this.video.videoWidth,
-      height: frames[0]?.height || this.video.videoHeight,
-      capturedCount: captureCount,
+      streamedCount,
+      width: width || frames[0]?.width || this.video.videoWidth,
+      height: height || frames[0]?.height || this.video.videoHeight,
+      capturedCount: streamedCount + frames.length,
     };
   }
 
@@ -1309,6 +1457,7 @@ export class CameraController {
   }
 
   stop({ clearLensCache = true } = {}) {
+    this.cancelPreCaptureBurst();
     if (this.stream) {
       for (const track of this.stream.getTracks()) {
         try {

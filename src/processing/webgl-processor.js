@@ -239,12 +239,45 @@ export class WebGLImageProcessor {
     }
   }
 
+  _clearFboIdleTimer() {
+    if (this._fboIdleTimer !== null && this._fboIdleTimer !== undefined) {
+      clearTimeout(this._fboIdleTimer);
+      this._fboIdleTimer = null;
+    }
+  }
+
+  _scheduleFboIdleRelease(delayMs = 6000) {
+    this._clearFboIdleTimer();
+    this._fboIdleTimer = setTimeout(() => {
+      this._fboIdleTimer = null;
+      this.releaseWorkingBuffers();
+    }, delayMs);
+  }
+
+  _acquireWorkingTargets(outWidth, outHeight, lumW, lumH, hdrSpec) {
+    this._clearFboIdleTimer();
+    const key = `${outWidth}x${outHeight}|${lumW}x${lumH}`;
+    if (this._fboCache && this._fboCache.key === key) {
+      return this._fboCache;
+    }
+    this.releaseWorkingBuffers();
+    const rtA = this._createRenderTarget(outWidth, outHeight, hdrSpec);
+    const rtB = this._createRenderTarget(outWidth, outHeight, hdrSpec);
+    const rtLum1 = this._createRenderTarget(lumW, lumH, hdrSpec);
+    const rtLum2 = this._createRenderTarget(lumW, lumH, hdrSpec);
+    this._fboCache = { key, rtA, rtB, rtLum1, rtLum2 };
+    this._fboPool = [rtA, rtB, rtLum1, rtLum2];
+    return this._fboCache;
+  }
+
   /**
    * Explicitly destroy intermediate FBOs & textures to minimize peak mobile VRAM
-   * right before WASM AVIF allocation.
+   * right before WASM AVIF allocation or during idle periods.
    */
   releaseWorkingBuffers() {
+    this._clearFboIdleTimer();
     const gl = this.gl;
+    this._fboCache = null;
     if (!gl || !this._fboPool) return;
     for (const target of this._fboPool) {
       if (target) {
@@ -293,6 +326,7 @@ export class WebGLImageProcessor {
       });
       // processHQ took ownership of and deleted `tex`
       tex = null;
+      this.releaseWorkingBuffers();
       this.canvas.width = 1;
       this.canvas.height = 1;
     } catch {
@@ -307,24 +341,33 @@ export class WebGLImageProcessor {
   }
 
   /**
-   * Upload burst frames once as GPU textures and provide zero-stall GPU downsampling (<=560px)
-   * and derotated native patch extraction (84x84), then hand over selected textures directly
-   * to processHQ() with zero redundant uploads.
+   * Upload burst frames once (or incrementally as they arrive during burst capture) as GPU textures
+   * and provide zero-stall GPU downsampling (<=560px) and derotated native patch extraction (84x84),
+   * then hand over selected textures directly to processHQ() with zero redundant uploads.
    */
-  createFrameTextureSession(frames) {
+  createFrameTextureSession(frames = []) {
     const gl = this.gl;
     const rgbaSpec = {
       internalFormat: gl.RGBA,
       format: gl.RGBA,
       type: gl.UNSIGNED_BYTE,
     };
-    const entries = frames.map((frame) => ({
-      tex: this._uploadTexture(0, frame),
-      width: frame.width || 1,
-      height: frame.height || 1,
-    }));
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, null);
+    const entries = [];
+    const addFrame = (frame) => {
+      if (!frame) return -1;
+      const entry = {
+        tex: this._uploadTexture(0, frame),
+        width: frame.width || 1,
+        height: frame.height || 1,
+      };
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, null);
+      entries.push(entry);
+      return entries.length - 1;
+    };
+    for (const frame of frames) {
+      addFrame(frame);
+    }
 
     let medTarget = null;
     let patchTarget = null;
@@ -589,6 +632,12 @@ export class WebGLImageProcessor {
     };
 
     return {
+      addFrame,
+      getFrameCount: () => entries.length,
+      getDimensions: () => ({
+        width: entries[0]?.width || 0,
+        height: entries[0]?.height || 0,
+      }),
       downsampleRgba,
       downsampleAllRgba,
       extractPatchRgba,
@@ -621,6 +670,7 @@ export class WebGLImageProcessor {
       preMergedCoverage = -1.0,
       flipOutputY = false,
       preUploadedTextures = null,
+      reuseWorkingBuffers = true,
     }
   ) {
     this._warmedUp = true;
@@ -662,12 +712,30 @@ export class WebGLImageProcessor {
     const filmFade = Number.isFinite(prof.filmFade) ? prof.filmFade : 0.0;
     const warmth = Number.isFinite(prof.warmth) ? prof.warmth : 0.0;
 
-    try {
-      this.releaseWorkingBuffers();
+    const lumScale = Math.min(1, 160 / Math.max(outWidth, outHeight));
+    const lumW = Math.max(8, Math.round(outWidth * lumScale));
+    const lumH = Math.max(8, Math.round(outHeight * lumScale));
+    const canReuseFbos = Boolean(reuseWorkingBuffers && outWidth * outHeight <= 16_500_000);
+    let succeeded = false;
 
+    try {
       const hdrSpec = this.hdrConfig;
-      const rtA = this._createRenderTarget(outWidth, outHeight, hdrSpec);
-      createdTargets.push(rtA);
+      let rtA;
+      let rtB = null;
+      let rtLum1 = null;
+      let rtLum2 = null;
+
+      if (canReuseFbos) {
+        const cached = this._acquireWorkingTargets(outWidth, outHeight, lumW, lumH, hdrSpec);
+        rtA = cached.rtA;
+        rtB = cached.rtB;
+        rtLum1 = cached.rtLum1;
+        rtLum2 = cached.rtLum2;
+      } else {
+        this.releaseWorkingBuffers();
+        rtA = this._createRenderTarget(outWidth, outHeight, hdrSpec);
+        createdTargets.push(rtA);
+      }
 
       // Upload source frame textures (or take ownership of pre-uploaded GPU textures) and delete right after Pass 1
       if (usePreUploaded) {
@@ -798,12 +866,11 @@ export class WebGLImageProcessor {
       sourceTextures.length = 0;
 
       // Pass 2a: Stratified log2 luminance downsample -> rtLum1 (<=160px long edge)
-      const lumScale = Math.min(1, 160 / Math.max(outWidth, outHeight));
-      const lumW = Math.max(8, Math.round(outWidth * lumScale));
-      const lumH = Math.max(8, Math.round(outHeight * lumScale));
-      const rtLum1 = this._createRenderTarget(lumW, lumH, hdrSpec);
-      const rtLum2 = this._createRenderTarget(lumW, lumH, hdrSpec);
-      createdTargets.push(rtLum1, rtLum2);
+      if (!canReuseFbos) {
+        rtLum1 = this._createRenderTarget(lumW, lumH, hdrSpec);
+        rtLum2 = this._createRenderTarget(lumW, lumH, hdrSpec);
+        createdTargets.push(rtLum1, rtLum2);
+      }
 
       gl.bindFramebuffer(gl.FRAMEBUFFER, rtLum1.fbo);
       gl.viewport(0, 0, lumW, lumH);
@@ -839,8 +906,10 @@ export class WebGLImageProcessor {
       this._unbindTextureUnits(2);
 
       const runDenoisePass = noiseSigma * denoiseStrength > 0.0018;
-      const rtB = this._createRenderTarget(outWidth, outHeight, hdrSpec);
-      createdTargets.push(rtB);
+      if (!canReuseFbos) {
+        rtB = this._createRenderTarget(outWidth, outHeight, hdrSpec);
+        createdTargets.push(rtB);
+      }
 
       let hdrInputForTonemap = rtA;
       let tonemapTarget = rtB;
@@ -894,19 +963,21 @@ export class WebGLImageProcessor {
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
       this._unbindTextureUnits(2);
 
-      // Release consumed input FBO and luminance pyramid prior to Pass 5
-      gl.deleteFramebuffer(hdrInputForTonemap.fbo);
-      gl.deleteTexture(hdrInputForTonemap.tex);
-      hdrInputForTonemap.fbo = null;
-      hdrInputForTonemap.tex = null;
-      gl.deleteFramebuffer(rtLum1.fbo);
-      gl.deleteTexture(rtLum1.tex);
-      rtLum1.fbo = null;
-      rtLum1.tex = null;
-      gl.deleteFramebuffer(rtLum2.fbo);
-      gl.deleteTexture(rtLum2.tex);
-      rtLum2.fbo = null;
-      rtLum2.tex = null;
+      // Release consumed input FBO and luminance pyramid prior to Pass 5 when not reusing pool
+      if (!canReuseFbos) {
+        gl.deleteFramebuffer(hdrInputForTonemap.fbo);
+        gl.deleteTexture(hdrInputForTonemap.tex);
+        hdrInputForTonemap.fbo = null;
+        hdrInputForTonemap.tex = null;
+        gl.deleteFramebuffer(rtLum1.fbo);
+        gl.deleteTexture(rtLum1.tex);
+        rtLum1.fbo = null;
+        rtLum1.tex = null;
+        gl.deleteFramebuffer(rtLum2.fbo);
+        gl.deleteTexture(rtLum2.tex);
+        rtLum2.fbo = null;
+        rtLum2.tex = null;
+      }
 
       // Pass 5: 8-neighbor AMD FidelityFX-style CAS Sharpen + TPDF dither -> Default Canvas Framebuffer
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
@@ -927,6 +998,7 @@ export class WebGLImageProcessor {
       if (!flipOutputY) {
         gl.flush();
       }
+      succeeded = true;
     } finally {
       for (const tex of sourceTextures) {
         try {
@@ -935,8 +1007,14 @@ export class WebGLImageProcessor {
           // ignore
         }
       }
-      this._fboPool = createdTargets;
-      this.releaseWorkingBuffers();
+      if (canReuseFbos && succeeded) {
+        this._scheduleFboIdleRelease(6000);
+      } else {
+        if (!canReuseFbos) {
+          this._fboPool = createdTargets;
+        }
+        this.releaseWorkingBuffers();
+      }
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     }
   }

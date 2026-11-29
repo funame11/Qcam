@@ -2,18 +2,22 @@
  * Client-side AVIF encoder wrapper (native Canvas AVIF -> native WebCodecs AV1 4:4:4 ->
  * parallel WASM libavif Grid). Verifies every native/WebCodecs path strictly before use.
  */
-import { muxAv1ObuToAvif } from './avif-grid-muxer.js';
+import {
+  muxAv1ObuToAvif,
+  muxAv1ObusToAvifGrid,
+  planAvifGrid,
+} from './avif-grid-muxer.js';
 
 export const AVIF_MIME_TYPE = 'image/avif';
 export const JPEG_MIME_TYPE = 'image/jpeg';
 
 export const AVIF_DEFAULT_OPTIONS = Object.freeze({
-  quality: 86,
+  quality: 88,
   qualityAlpha: -1,
   denoiseLevel: 0,
   tileColsLog2: 0,
   tileRowsLog2: 0,
-  speed: 8,
+  speed: 9,
   subsample: 1, // YUV 4:2:0
   chromaDeltaQ: true,
   sharpness: 0,
@@ -243,43 +247,26 @@ export function supportsWebCodecsAv1() {
   return webCodecsAv1Promise;
 }
 
-/**
- * Encode a right-side-up Canvas / OffscreenCanvas / ImageBitmap directly to an AVIF Blob
- * using the browser's native WebCodecs AV1 High Profile (4:4:4 full-range) encoder.
- * Returns null if unsupported or if encoding fails so callers fall back cleanly to WASM.
- */
-export async function encodeAvifWithWebCodecs(
-  sourceCanvas,
-  width,
-  height,
-  { quality = AVIF_DEFAULT_OPTIONS.quality } = {}
-) {
-  if (
-    !sourceCanvas ||
-    typeof VideoEncoder !== 'function' ||
-    typeof VideoFrame !== 'function'
-  ) {
-    return null;
-  }
-  const safeW = Math.round(width);
-  const safeH = Math.round(height);
-  if (safeW < 2 || safeH < 2 || safeW > 16384 || safeH > 8704) {
-    return null;
-  }
+const webCodecsSupportCache = new Map();
 
-  const safeQuality = Math.max(
-    1,
-    Math.min(100, Math.round(Number(quality) || AVIF_DEFAULT_OPTIONS.quality))
-  );
-  // Map quality (1..100, default 86) -> WebCodecs AV1 quantizer (4..63, default 22).
-  // With AV1 High Profile 4:4:4 full-range, q=22 yields ~44.8 dB RGB PSNR / ~46.7 dB Y PSNR.
-  const quantizer = Math.max(4, Math.min(63, Math.round((100 - safeQuality) * 1.6)));
-  const { levelStr, levelIdx } = selectAv1LevelForDimensions(safeW, safeH);
+async function isWebCodecsConfigSupportedCached(config) {
+  const key = `${config.codec}|${config.width}x${config.height}|${config.bitrateMode}|${config.latencyMode}`;
+  if (webCodecsSupportCache.has(key)) {
+    return webCodecsSupportCache.get(key);
+  }
+  const sup = await VideoEncoder.isConfigSupported(config);
+  const supported = Boolean(sup?.supported);
+  webCodecsSupportCache.set(key, supported);
+  return supported;
+}
+
+async function encodeWebCodecsAv1Obu(sourceCanvas, width, height, quantizer) {
+  const { levelStr, levelIdx } = selectAv1LevelForDimensions(width, height);
   const codec = `av01.1.${levelStr}M.08`;
   const config = {
     codec,
-    width: safeW,
-    height: safeH,
+    width,
+    height,
     bitrateMode: 'quantizer',
     latencyMode: 'realtime',
   };
@@ -287,8 +274,8 @@ export async function encodeAvifWithWebCodecs(
   let vf = null;
   let encoder = null;
   try {
-    const sup = await VideoEncoder.isConfigSupported(config);
-    if (!sup?.supported) return null;
+    const supported = await isWebCodecsConfigSupportedCached(config);
+    if (!supported) return null;
 
     let obuBytes = null;
     let outMeta = null;
@@ -331,20 +318,7 @@ export async function encodeAvifWithWebCodecs(
       fullRange: true,
     };
 
-    const avifBytes = muxAv1ObuToAvif({
-      obuBytes,
-      width: safeW,
-      height: safeH,
-      profile: 1,
-      levelIdx,
-      chromaSubsampling: '444',
-      colorSpace,
-    });
-    if (!avifBytes || !isValidAvifBytes(avifBytes)) {
-      return null;
-    }
-
-    return new Blob([avifBytes], { type: AVIF_MIME_TYPE });
+    return { obuBytes, levelIdx, colorSpace };
   } catch {
     return null;
   } finally {
@@ -365,8 +339,162 @@ export async function encodeAvifWithWebCodecs(
   }
 }
 
+function createTileCropCanvas(width, height) {
+  if (typeof OffscreenCanvas === 'function') {
+    return new OffscreenCanvas(width, height);
+  }
+  if (typeof document !== 'undefined' && typeof document.createElement === 'function') {
+    const c = document.createElement('canvas');
+    c.width = width;
+    c.height = height;
+    return c;
+  }
+  return null;
+}
+
+function drawEdgeClampedTile(sourceCanvas, srcW, srcH, sx, sy, tileW, tileH) {
+  const tileCanvas = createTileCropCanvas(tileW, tileH);
+  if (!tileCanvas) return null;
+  const ctx = tileCanvas.getContext('2d');
+  if (!ctx) return null;
+
+  const copyW = Math.min(tileW, srcW - sx);
+  const copyH = Math.min(tileH, srcH - sy);
+  ctx.drawImage(sourceCanvas, sx, sy, copyW, copyH, 0, 0, copyW, copyH);
+
+  // Clamp right/bottom overhang to last valid border pixel so AV1 64x64 superblocks never see black edges
+  if (copyW < tileW && copyW > 0) {
+    ctx.drawImage(tileCanvas, copyW - 1, 0, 1, copyH, copyW, 0, tileW - copyW, copyH);
+  }
+  if (copyH < tileH && copyH > 0) {
+    ctx.drawImage(tileCanvas, 0, copyH - 1, tileW, 1, 0, copyH, tileW, tileH - copyH);
+  }
+  return tileCanvas;
+}
+
+/**
+ * Encode a right-side-up Canvas / OffscreenCanvas / ImageBitmap directly to an AVIF Blob
+ * using the browser's native WebCodecs AV1 High Profile (4:4:4 full-range) encoder.
+ * Automatically parallelizes high-MP frames across concurrent 64px-aligned AVIF Grid tiles
+ * on multi-core CPUs while preserving identical 4:4:4 full-range quality.
+ * Returns null if unsupported or if encoding fails so callers fall back cleanly to WASM.
+ */
+export async function encodeAvifWithWebCodecs(
+  sourceCanvas,
+  width,
+  height,
+  { quality = AVIF_DEFAULT_OPTIONS.quality } = {}
+) {
+  if (
+    !sourceCanvas ||
+    typeof VideoEncoder !== 'function' ||
+    typeof VideoFrame !== 'function'
+  ) {
+    return null;
+  }
+  const safeW = Math.round(width);
+  const safeH = Math.round(height);
+  if (safeW < 2 || safeH < 2 || safeW > 16384 || safeH > 8704) {
+    return null;
+  }
+
+  const safeQuality = Math.max(
+    1,
+    Math.min(100, Math.round(Number(quality) || AVIF_DEFAULT_OPTIONS.quality))
+  );
+  // Map quality (1..100, default 88) -> WebCodecs AV1 quantizer (4..63, default 19).
+  // With AV1 High Profile 4:4:4 full-range, q=19..22 yields ~45-47 dB RGB/Y PSNR.
+  const quantizer = Math.max(4, Math.min(63, Math.round((100 - safeQuality) * 1.6)));
+
+  const pixels = safeW * safeH;
+  const hwCores =
+    typeof navigator !== 'undefined' && Number.isFinite(navigator.hardwareConcurrency)
+      ? Math.max(1, Math.floor(navigator.hardwareConcurrency))
+      : 2;
+
+  // Parallel WebCodecs AV1 Grid for >= 2.4 MP frames on multi-core CPUs (scales across cores without
+  // oversubscribing 2-core devices; smaller frames stay on zero-copy single VideoEncoder at ~60-120ms).
+  if (pixels >= 2_400_000 && hwCores >= 2) {
+    const targetTiles =
+      hwCores >= 6 && pixels >= 6_000_000 ? 6 : hwCores >= 4 ? 4 : 2;
+    const grid = planAvifGrid(safeW, safeH, targetTiles);
+    if (grid.cols * grid.rows > 1) {
+      const tileCanvases = [];
+      try {
+        const tileJobs = [];
+        for (let r = 0; r < grid.rows; r++) {
+          for (let c = 0; c < grid.cols; c++) {
+            const tileCanvas = drawEdgeClampedTile(
+              sourceCanvas,
+              safeW,
+              safeH,
+              c * grid.tileWidth,
+              r * grid.tileHeight,
+              grid.tileWidth,
+              grid.tileHeight
+            );
+            if (!tileCanvas) {
+              throw new Error('Tile canvas unavailable');
+            }
+            tileCanvases.push(tileCanvas);
+            tileJobs.push(
+              encodeWebCodecsAv1Obu(tileCanvas, grid.tileWidth, grid.tileHeight, quantizer)
+            );
+          }
+        }
+
+        const tileResults = await Promise.all(tileJobs);
+        if (tileResults.every((r) => r && r.obuBytes && r.obuBytes.byteLength >= 8)) {
+          const avifBytes = muxAv1ObusToAvifGrid({
+            outputWidth: safeW,
+            outputHeight: safeH,
+            tileWidth: grid.tileWidth,
+            tileHeight: grid.tileHeight,
+            cols: grid.cols,
+            rows: grid.rows,
+            tileObus: tileResults.map((r) => r.obuBytes),
+            profile: 1,
+            levelIdx: tileResults[0].levelIdx,
+            chromaSubsampling: '444',
+            colorSpace: tileResults[0].colorSpace,
+          });
+          if (avifBytes && isValidAvifBytes(avifBytes)) {
+            return new Blob([avifBytes], { type: AVIF_MIME_TYPE });
+          }
+        }
+      } catch {
+        // Fall through to single-frame WebCodecs path
+      } finally {
+        for (const tc of tileCanvases) {
+          tc.width = 1;
+          tc.height = 1;
+        }
+      }
+    }
+  }
+
+  const single = await encodeWebCodecsAv1Obu(sourceCanvas, safeW, safeH, quantizer);
+  if (!single) return null;
+
+  const avifBytes = muxAv1ObuToAvif({
+    obuBytes: single.obuBytes,
+    width: safeW,
+    height: safeH,
+    profile: 1,
+    levelIdx: single.levelIdx,
+    chromaSubsampling: '444',
+    colorSpace: single.colorSpace,
+  });
+  if (!avifBytes || !isValidAvifBytes(avifBytes)) {
+    return null;
+  }
+
+  return new Blob([avifBytes], { type: AVIF_MIME_TYPE });
+}
+
 let compiledWasmPromise = null;
 let encoderModulePromise = null;
+let wasmJitWarmedUp = false;
 
 /**
  * Accept a pre-compiled WebAssembly.Module transferred from the main thread or another worker
@@ -460,7 +588,18 @@ export async function warmupAvifEncoder({ forceWasm = false, wasmModule = null }
   if (!forceWasm && (await supportsNativeCanvasAvif())) {
     return 'native';
   }
-  await loadAvifEncoderModule();
+  const mod = await loadAvifEncoderModule();
+  // Execute a tiny 16x16 dry-run encode once during idle startup so V8/JSC tier-up JIT
+  // compiles the WASM libaom hot path before the very first shutter press.
+  if (!wasmJitWarmedUp && mod && typeof mod.encode === 'function') {
+    wasmJitWarmedUp = true;
+    try {
+      const tiny = new Uint8Array(16 * 16 * 4).fill(128);
+      mod.encode(tiny, 16, 16, normalizeAvifOptions({ speed: 9, enableSharpYUV: false }));
+    } catch {
+      // non-fatal
+    }
+  }
   return 'wasm';
 }
 
@@ -471,9 +610,6 @@ export async function warmupAvifEncoder({ forceWasm = false, wasmModule = null }
 export function resolveAdaptiveAvifOptions(width, height, options = {}) {
   const pixelCount = Math.round(width) * Math.round(height);
   const adaptiveOpts = { ...options };
-  if (adaptiveOpts.speed === undefined && pixelCount <= 2_100_000) {
-    adaptiveOpts.speed = 7;
-  }
   if (adaptiveOpts.enableSharpYUV === undefined && pixelCount > 2_100_000) {
     adaptiveOpts.enableSharpYUV = false;
   }

@@ -73,6 +73,7 @@ class QcamApp {
     this._encodeQueue = [];
     this._isDrainingEncodeQueue = false;
     this._stagedEncodeBytes = 0;
+    this._nextStreamBurstId = 0;
     this.pendingProcessCount = 0;
     this.maxPendingJobs = 3;
     this.maxRawBurstQueued = 3;
@@ -96,6 +97,8 @@ class QcamApp {
       onToggleGrid: () => this.toggleGrid(),
       onCycleTimer: () => this.cycleTimer(),
       onRetryCamera: () => this.startCamera(),
+      onShutterPreCaptureStart: () => this.handleShutterPreCaptureStart(),
+      onShutterPreCaptureCancel: () => this.handleShutterPreCaptureCancel(),
       onShutterClick: () => this.handleShutter(),
       onSwitchCamera: () => this.switchCamera(),
       onZoomChange: (zoom) => this.applyZoom(zoom),
@@ -257,6 +260,7 @@ class QcamApp {
 
   async switchCamera() {
     if (this.isCapturing || this.countdownRemaining > 0 || this.isSwitchingCamera) return;
+    this.camera.cancelPreCaptureBurst();
     this.isSwitchingCamera = true;
     this.ui.animateSwitchCamera();
     try {
@@ -277,6 +281,7 @@ class QcamApp {
 
   async selectBackLens(deviceId) {
     if (this.isCapturing || this.countdownRemaining > 0 || this.isSwitchingCamera) return;
+    this.camera.cancelPreCaptureBurst();
     this.isSwitchingCamera = true;
     try {
       const info = await this.camera.selectBackLens(deviceId);
@@ -299,6 +304,7 @@ class QcamApp {
 
   async selectResolutionPreset(presetId) {
     if (this.isCapturing || this.countdownRemaining > 0 || this.isSwitchingCamera) return;
+    this.camera.cancelPreCaptureBurst();
     const next = normalizeResolutionPreset(presetId);
     this.settings.cameraResolution = next;
     this._persistSettings();
@@ -454,8 +460,12 @@ class QcamApp {
   }
 
   _releaseQueuedJobs() {
+    this.camera.cancelPreCaptureBurst();
     while (this._bgQueue.length > 0) {
       const job = this._bgQueue.shift();
+      if (job?.streamBurstId) {
+        this.pipeline.abortStreamBurst(job.streamBurstId);
+      }
       for (const frame of job?.frames || []) {
         try {
           frame?.close?.();
@@ -471,6 +481,61 @@ class QcamApp {
       this.pendingProcessCount = Math.max(0, this.pendingProcessCount - 1);
     }
     this._syncShutterState();
+  }
+
+  handleShutterPreCaptureStart() {
+    if (
+      this.isCapturing ||
+      this._isQueueAtCapacity() ||
+      this.settings.timerSeconds > 0 ||
+      this.countdownRemaining > 0 ||
+      !this.camera.stream
+    ) {
+      return;
+    }
+
+    const caps = this.pipeline.getCapabilities();
+    const info = this.streamInfo || this.camera.getStreamInfo();
+    const format = this.settings.outputFormat === 'jpeg' ? 'jpeg' : 'avif';
+    const vw = info?.videoWidth || this.camera.video.videoWidth || 0;
+    const vh = info?.videoHeight || this.camera.video.videoHeight || 0;
+    const plan = selectHqCapturePlan({
+      preferTakePhoto: this.platform.preferTakePhoto,
+      hasImageCapture: Boolean(
+        this.camera.imageCapture && typeof this.camera.imageCapture.takePhoto === 'function'
+      ),
+      streamWidth: vw,
+      streamHeight: vh,
+      photoMaxWidth: info?.photoMaxWidth || null,
+      photoMaxHeight: info?.photoMaxHeight || null,
+      aspectRatio: this.settings.aspectRatio,
+      softwareZoom: this.camera.softwareZoom,
+      outputMegapixels: this.settings.outputMegapixels,
+      outputFormat: format,
+      maxTextureSize: caps.maxTextureSize,
+      supportsNativeAvif: caps.supportsNativeAvif,
+    });
+    if (plan.captureMethod !== 'burst') return;
+
+    const stabilizationMode = normalizeStabilizationMode(this.settings.stabilization);
+    const canStream =
+      !this._isDrainingQueue &&
+      this._bgQueue.length === 0 &&
+      this.pipeline.canStreamBurst(vw, vh);
+    const streamBurstId = canStream ? ++this._nextStreamBurstId : null;
+
+    this.camera.startPreCaptureBurst(4, 180, {
+      stabilizationMode,
+      onFrame: streamBurstId
+        ? (bmp) => this.pipeline.streamBurstFrame(streamBurstId, bmp)
+        : null,
+      onCancel: streamBurstId ? () => this.pipeline.abortStreamBurst(streamBurstId) : null,
+      meta: streamBurstId ? { streamBurstId } : null,
+    });
+  }
+
+  handleShutterPreCaptureCancel() {
+    this.camera.cancelPreCaptureBurst();
   }
 
   handleShutter() {
@@ -546,16 +611,19 @@ class QcamApp {
     const stabilizationMode = normalizeStabilizationMode(this.settings.stabilization);
 
     let queuedJob = null;
+    let streamBurstId = null;
     try {
       const caps = this.pipeline.getCapabilities();
       const info = this.streamInfo || this.camera.getStreamInfo();
+      const vw = info?.videoWidth || this.camera.video.videoWidth || 0;
+      const vh = info?.videoHeight || this.camera.video.videoHeight || 0;
       const plan = selectHqCapturePlan({
         preferTakePhoto: this.platform.preferTakePhoto,
         hasImageCapture: Boolean(
           this.camera.imageCapture && typeof this.camera.imageCapture.takePhoto === 'function'
         ),
-        streamWidth: info?.videoWidth || this.camera.video.videoWidth || 0,
-        streamHeight: info?.videoHeight || this.camera.video.videoHeight || 0,
+        streamWidth: vw,
+        streamHeight: vh,
         photoMaxWidth: info?.photoMaxWidth || null,
         photoMaxHeight: info?.photoMaxHeight || null,
         aspectRatio,
@@ -569,6 +637,7 @@ class QcamApp {
       let frames = [];
       let captureSource = 'burstStream';
       if (plan.captureMethod === 'takePhoto') {
+        this.camera.cancelPreCaptureBurst();
         const still = await this.camera.tryCaptureTakePhoto();
         if (still?.bitmap) {
           frames = [still.bitmap];
@@ -576,15 +645,36 @@ class QcamApp {
         }
       }
       if (!frames.length) {
-        const burst = await this.camera.captureBurstFrames(4, 220, { stabilizationMode });
-        frames = burst.frames;
-        captureSource = burst.sourceType;
+        const preBurst = !fromTimer
+          ? await this.camera.consumePreCaptureBurst({ stabilizationMode, frameCount: 4 })
+          : null;
+        if (preBurst) {
+          frames = preBurst.frames;
+          captureSource = preBurst.sourceType;
+          streamBurstId = preBurst.streamedCount > 0 ? preBurst.meta?.streamBurstId || null : null;
+        } else {
+          const canStream =
+            !this._isDrainingQueue &&
+            this._bgQueue.length === 0 &&
+            this.pipeline.canStreamBurst(vw, vh);
+          const candidateBurstId = canStream ? ++this._nextStreamBurstId : null;
+          const burst = await this.camera.captureBurstFrames(4, 180, {
+            stabilizationMode,
+            onFrame: candidateBurstId
+              ? (bmp) => this.pipeline.streamBurstFrame(candidateBurstId, bmp)
+              : null,
+          });
+          frames = burst.frames;
+          captureSource = burst.sourceType;
+          streamBurstId = burst.streamedCount > 0 ? candidateBurstId : null;
+        }
       }
 
       this.lastCaptureSource = captureSource;
       queuedJob = {
         mode,
         frames,
+        streamBurstId,
         aspectRatio,
         softwareZoom,
         mirrorX: mirrorOutput,
@@ -602,6 +692,9 @@ class QcamApp {
       this._bgQueue.push(queuedJob);
       this.pendingProcessCount += 1;
     } catch (err) {
+      if (streamBurstId && !queuedJob) {
+        this.pipeline.abortStreamBurst(streamBurstId);
+      }
       this.ui.showToast(`撮影エラー: ${err?.message || '再試行してください'}`);
     } finally {
       // Unlock shutter immediately after frame acquisition so continuous shooting never waits on encode
@@ -625,6 +718,9 @@ class QcamApp {
         try {
           handedOffToEncode = await this._processQueuedJob(job);
         } catch (err) {
+          if (job?.streamBurstId) {
+            this.pipeline.abortStreamBurst(job.streamBurstId);
+          }
           for (const frame of job?.frames || []) {
             try {
               frame?.close?.();
@@ -649,9 +745,12 @@ class QcamApp {
   }
 
   async _processQueuedJob(job) {
+    const packRgb24 =
+      this._encodeQueue.length >= 2 || this._stagedEncodeBytes >= 120 * 1024 * 1024;
     const processed = await this.pipeline.process({
       mode: job.mode,
       frames: job.frames,
+      streamBurstId: job.streamBurstId || null,
       aspectRatio: job.aspectRatio,
       softwareZoom: job.softwareZoom,
       mirrorX: job.mirrorX,
@@ -662,10 +761,11 @@ class QcamApp {
       stabilizationMode: job.stabilizationMode,
       colorProfile: job.colorProfile,
       allowDeferredAvif: true,
+      packRgb24,
     });
 
     if (processed?.needsAvifEncode && processed.pixelBuffer) {
-      // Stage 1 GPU develop completed & freed all 5 raw bitmaps; queue compact RGB24 for Stage 2 AVIF encode
+      // Stage 1 GPU develop completed & freed raw bitmaps; hand off pixel buffer for Stage 2 AVIF encode
       const stagedBytes = processed.pixelBuffer.byteLength || 0;
       this._stagedEncodeBytes += stagedBytes;
       this._encodeQueue.push({ job, deferred: processed, stagedBytes });
@@ -1176,6 +1276,7 @@ class QcamApp {
     document.addEventListener('visibilitychange', () => {
       if (document.hidden) {
         this._cancelCountdown();
+        this.camera.cancelPreCaptureBurst();
       } else {
         this._swRegistration?.update?.().catch(() => {});
         if (this.ui.els.cameraOverlay.hidden) {

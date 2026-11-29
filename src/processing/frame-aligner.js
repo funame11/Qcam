@@ -44,7 +44,7 @@ function srgbChannelToLinear(c) {
  * - linear & sRGB luminance distribution / percentiles / dynamic range in EV
  * - confidence-gated near-neutral Auto White Balance gains [r, g, b]
  */
-export function analyzeRgbaScene(rgbaData, width, height) {
+export function analyzeRgbaScene(rgbaData, width, height, { precomputedLuma = null } = {}) {
   if (!rgbaData || width < 8 || height < 8) {
     return {
       noiseSigma: 0.012,
@@ -65,7 +65,8 @@ export function analyzeRgbaScene(rgbaData, width, height) {
   }
 
   const totalCount = width * height;
-  const lumaByte = new Uint8Array(totalCount);
+  const hasPreLuma = precomputedLuma && precomputedLuma.length === totalCount;
+  const lumaByte = hasPreLuma ? precomputedLuma : new Uint8Array(totalCount);
   const hist = new Uint32Array(256);
 
   let shadowCount = 0;
@@ -81,11 +82,13 @@ export function analyzeRgbaScene(rgbaData, width, height) {
   let wbEligibleCount = 0;
 
   for (let i = 0, p = 0; i < totalCount; i++, p += 4) {
-    const r = rgbaData[p];
-    const g = rgbaData[p + 1];
-    const b = rgbaData[p + 2];
-    const yByte = (54 * r + 183 * g + 19 * b) >> 8;
-    lumaByte[i] = yByte;
+    let yByte;
+    if (hasPreLuma) {
+      yByte = lumaByte[i];
+    } else {
+      yByte = (54 * rgbaData[p] + 183 * rgbaData[p + 1] + 19 * rgbaData[p + 2]) >> 8;
+      lumaByte[i] = yByte;
+    }
     hist[yByte] += 1;
 
     // Integer thresholds equivalent to yByte/255 < 0.16 (<=40), > 0.86 (>=220), > 0.97 (>=248), [0.08..0.90] ([21..229])
@@ -98,18 +101,23 @@ export function analyzeRgbaScene(rgbaData, width, height) {
     }
 
     // Subsample every 2nd pixel for linear-light gray-zone WB stats
-    if ((i & 1) === 0 && r < 248 && g < 248 && b < 248 && (r > 22 || g > 22 || b > 22)) {
-      wbEligibleCount += 1;
-      const lr = SRGB_TO_LINEAR_LUT[r];
-      const lg = SRGB_TO_LINEAR_LUT[g];
-      const lb = SRGB_TO_LINEAR_LUT[b];
-      const maxC = lr > lg ? (lr > lb ? lr : lb) : lg > lb ? lg : lb;
-      const minC = lr < lg ? (lr < lb ? lr : lb) : lg < lb ? lg : lb;
-      if (maxC > 0.015 && maxC - minC <= maxC * 0.24) {
-        neutralLinR += lr;
-        neutralLinG += lg;
-        neutralLinB += lb;
-        neutralCount += 1;
+    if ((i & 1) === 0) {
+      const r = rgbaData[p];
+      const g = rgbaData[p + 1];
+      const b = rgbaData[p + 2];
+      if (r < 248 && g < 248 && b < 248 && (r > 22 || g > 22 || b > 22)) {
+        wbEligibleCount += 1;
+        const lr = SRGB_TO_LINEAR_LUT[r];
+        const lg = SRGB_TO_LINEAR_LUT[g];
+        const lb = SRGB_TO_LINEAR_LUT[b];
+        const maxC = lr > lg ? (lr > lb ? lr : lb) : lg > lb ? lg : lb;
+        const minC = lr < lg ? (lr < lb ? lr : lb) : lg < lb ? lg : lb;
+        if (maxC > 0.015 && maxC - minC <= maxC * 0.24) {
+          neutralLinR += lr;
+          neutralLinG += lg;
+          neutralLinB += lb;
+          neutralCount += 1;
+        }
       }
     }
   }
@@ -472,7 +480,7 @@ function computePatchGradient(luma, width, height, cx, cy, radius) {
  * Measure resistance to periodic / 1D-stripe self-similarity ambiguity by checking
  * minimum ZSAD against small spatial shifts around (cx, cy).
  */
-function computePatchUniqueness(luma, width, height, cx, cy, half = 8) {
+function computePatchUniqueness(luma, width, height, cx, cy, half = 8, minRequiredUniq = 0) {
   const margin = half + 12;
   if (cx < margin || cy < margin || cx + margin >= width || cy + margin >= height) {
     return 0.5;
@@ -489,6 +497,7 @@ function computePatchUniqueness(luma, width, height, cx, cy, half = 8) {
     [0, -6],
     [0, 6],
   ];
+  const minDiffCutoff = minRequiredUniq > 0.15 ? minRequiredUniq * 16 : 0;
   let minSelfDiff = Infinity;
   for (let s = 0; s < shifts.length; s++) {
     const sx = shifts[s][0];
@@ -505,7 +514,12 @@ function computePatchUniqueness(luma, width, height, cx, cy, half = 8) {
       }
     }
     const mean = count > 0 ? sad / count : 0;
-    if (mean < minSelfDiff) minSelfDiff = mean;
+    if (mean < minSelfDiff) {
+      minSelfDiff = mean;
+      if (minDiffCutoff > 0 && minSelfDiff <= minDiffCutoff) {
+        return Math.max(0.15, Math.min(1.0, minSelfDiff / 16));
+      }
+    }
   }
   return Math.max(0.15, Math.min(1.0, minSelfDiff / 16));
 }
@@ -542,8 +556,10 @@ export function selectAnchorPoints(luma, width, height) {
       for (let py = baseY + Math.floor(stepY / 2); py < baseY + sectorH - 5; py += stepY) {
         for (let px = baseX + Math.floor(stepX / 2); px < baseX + sectorW - 5; px += stepX) {
           const g = computePatchGradient(luma, width, height, px, py, 10);
-          if (g <= 0.5) continue;
-          const uniq = g >= 2.0 ? computePatchUniqueness(luma, width, height, px, py) : 0.5;
+          if (g <= 0.5 || g <= bestScore) continue;
+          const minReqUniq = bestScore > 0 ? bestScore / g : 0;
+          const uniq =
+            g >= 2.0 ? computePatchUniqueness(luma, width, height, px, py, 8, minReqUniq) : 0.5;
           const score = g * uniq;
           if (score > bestScore) {
             bestScore = score;
@@ -747,8 +763,9 @@ function matchPatch(
 
   const baseDx = Math.round(initDx);
   const baseDy = Math.round(initDy);
-  const step = searchRadius > 8 ? 2 : 1;
-  const coarsePixelStride = searchRadius > 8 ? 2 : 1;
+  const useCoarseStep = searchRadius > 8 || (searchRadius >= 6 && halfSize >= 20);
+  const step = useCoarseStep ? 2 : 1;
+  const coarsePixelStride = useCoarseStep ? 2 : 1;
 
   const side = halfSize * 2 + 1;
   const fineCount = side * side;
@@ -1440,20 +1457,7 @@ export function estimateSimilarityAlignment(
  *
  * extractPatchFn(frameIndex, centerX, centerY, patchSize, angleRad, invScale) -> Uint8Array luminance
  */
-export function refineAlignmentWithNativePatches({
-  refIndex,
-  movIndex,
-  srcW,
-  srcH,
-  medW,
-  medH,
-  medAlign,
-  anchors = [],
-  extractPatchFn,
-  extractPatchesBatchFn = null,
-  patchSize = 84,
-  refPatchCache = null,
-}) {
+function collectNativePatchPlan({ srcW, srcH, medW, medH, medAlign, anchors = [], patchSize = 84 }) {
   const rx = srcW / medW;
   const ry = srcH / medH;
   const fullAlign = {
@@ -1464,26 +1468,15 @@ export function refineAlignmentWithNativePatches({
     ty: medAlign.ty * ry,
     residual: medAlign.residual,
   };
-
-  if (
-    !fullAlign.valid ||
-    (typeof extractPatchFn !== 'function' && typeof extractPatchesBatchFn !== 'function') ||
-    Math.max(rx, ry) <= 1.15 ||
-    !anchors.length
-  ) {
-    return fullAlign;
+  if (!fullAlign.valid || Math.max(rx, ry) <= 1.15 || !anchors.length) {
+    return { fullAlign, theta: 0, scale: 1, validItems: [] };
   }
-
   const cx = srcW * 0.5;
   const cy = srcH * 0.5;
   const theta = Math.atan2(fullAlign.b, fullAlign.a);
   const scale = Math.hypot(fullAlign.a, fullAlign.b) || 1;
-  const halfSearch = 7;
-  const innerHalf = Math.floor((patchSize - halfSearch * 2 - 4) / 2);
-  if (innerHalf < 12) return fullAlign;
-
-  // Pick up to 5 highest-scoring non-periodic 2D anchors within safe margins
   const margin = Math.ceil(patchSize * 0.65);
+
   const candidateAnchors = anchors
     .slice()
     .sort((u, v) => {
@@ -1511,7 +1504,6 @@ export function refineAlignmentWithNativePatches({
     const relY = anc.refY - cy;
     const predX = cx + fullAlign.a * relX - fullAlign.b * relY + fullAlign.tx;
     const predY = cy + fullAlign.b * relX + fullAlign.a * relY + fullAlign.ty;
-
     if (
       predX < margin ||
       predX > srcW - margin ||
@@ -1523,9 +1515,55 @@ export function refineAlignmentWithNativePatches({
     validItems.push({ anc, predX, predY, cacheKey: `${anc.refX},${anc.refY},${patchSize}` });
   }
 
-  // Batch all uncached reference patches + moving patches into one GPU readPixels when available
-  const batchedMovPatches = new Array(validItems.length).fill(null);
-  if (typeof extractPatchesBatchFn === 'function' && validItems.length > 0) {
+  return { fullAlign, theta, scale, validItems };
+}
+
+export function refineAlignmentWithNativePatches({
+  refIndex,
+  movIndex,
+  srcW,
+  srcH,
+  medW,
+  medH,
+  medAlign,
+  anchors = [],
+  extractPatchFn,
+  extractPatchesBatchFn = null,
+  patchSize = 84,
+  refPatchCache = null,
+  preExtractedMovPatches = null,
+  precomputedPatchPlan = null,
+}) {
+  const plan =
+    precomputedPatchPlan ||
+    collectNativePatchPlan({ srcW, srcH, medW, medH, medAlign, anchors, patchSize });
+  const { fullAlign, theta, scale, validItems } = plan;
+
+  if (
+    !fullAlign.valid ||
+    (!preExtractedMovPatches &&
+      typeof extractPatchFn !== 'function' &&
+      typeof extractPatchesBatchFn !== 'function') ||
+    !validItems.length
+  ) {
+    return fullAlign;
+  }
+
+  const halfSearch = 7;
+  const innerHalf = Math.floor((patchSize - halfSearch * 2 - 4) / 2);
+  if (innerHalf < 12) return fullAlign;
+
+  // Use cross-frame pre-extracted patches when provided, otherwise batch single-frame GPU readPixels
+  const batchedMovPatches =
+    Array.isArray(preExtractedMovPatches) && preExtractedMovPatches.length === validItems.length
+      ? preExtractedMovPatches
+      : new Array(validItems.length).fill(null);
+
+  if (
+    !preExtractedMovPatches &&
+    typeof extractPatchesBatchFn === 'function' &&
+    validItems.length > 0
+  ) {
     const batchReqs = [];
     const reqMeta = [];
     for (let idx = 0; idx < validItems.length; idx++) {
@@ -1858,6 +1896,7 @@ export function buildBurstAlignmentPlan({
   const refPatchCache = new Map();
 
   const candidates = [];
+  const medAlignedJobs = [];
   for (let i = 0; i < total; i++) {
     if (i === refIndex) continue;
 
@@ -1886,6 +1925,81 @@ export function buildBurstAlignmentPlan({
       maxShiftRatio: mode === STABILIZATION_MODES.HIGH ? 0.14 : 0.1,
       precomputedRef,
     });
+    const patchPlan = collectNativePatchPlan({
+      srcW,
+      srcH,
+      medW,
+      medH,
+      medAlign,
+      anchors: medAlign.anchors,
+      patchSize: 84,
+    });
+    medAlignedJobs.push({ frameIndex: i, sharpRatio, medAlign, patchPlan });
+  }
+
+  // Extract ALL uncached reference patches + ALL moving-frame patches across every candidate frame
+  // in ONE single GPU readPixels call (eliminates 2+ full GPU pipeline stalls per burst).
+  const preExtractedByFrame = new Map();
+  if (typeof extractPatchesBatchFn === 'function' && medAlignedJobs.length > 0) {
+    const patchSize = 84;
+    const allReqs = [];
+    const reqMeta = [];
+    const queuedRefKeys = new Set();
+
+    for (let j = 0; j < medAlignedJobs.length; j++) {
+      const job = medAlignedJobs[j];
+      const { validItems, theta, scale } = job.patchPlan;
+      if (!validItems.length) continue;
+      preExtractedByFrame.set(job.frameIndex, new Array(validItems.length).fill(null));
+      for (let idx = 0; idx < validItems.length; idx++) {
+        const item = validItems[idx];
+        if (!refPatchCache.has(item.cacheKey) && !queuedRefKeys.has(item.cacheKey)) {
+          queuedRefKeys.add(item.cacheKey);
+          allReqs.push({
+            frameIdx: refIndex,
+            centerX: item.anc.refX,
+            centerY: item.anc.refY,
+            angleRad: 0,
+            srcScale: 1,
+          });
+          reqMeta.push({ kind: 'ref', cacheKey: item.cacheKey });
+        }
+        allReqs.push({
+          frameIdx: job.frameIndex,
+          centerX: item.predX,
+          centerY: item.predY,
+          angleRad: theta,
+          srcScale: scale,
+        });
+        reqMeta.push({ kind: 'mov', frameIndex: job.frameIndex, idx });
+      }
+    }
+
+    if (allReqs.length > 0) {
+      const batchLumas = extractPatchesBatchFn(allReqs, patchSize);
+      if (Array.isArray(batchLumas) && batchLumas.length === allReqs.length) {
+        for (let k = 0; k < reqMeta.length; k++) {
+          const luma = batchLumas[k];
+          if (!luma) continue;
+          const meta = reqMeta[k];
+          if (meta.kind === 'ref') {
+            refPatchCache.set(meta.cacheKey, {
+              patch: luma,
+              integral: buildIntegralImage(luma, patchSize, patchSize),
+            });
+          } else {
+            const arr = preExtractedByFrame.get(meta.frameIndex);
+            if (arr) arr[meta.idx] = luma;
+          }
+        }
+      }
+    }
+  }
+
+  for (const job of medAlignedJobs) {
+    const i = job.frameIndex;
+    const sharpRatio = job.sharpRatio;
+    const medAlign = job.medAlign;
 
     const nativeAlign = refineAlignmentWithNativePatches({
       refIndex,
@@ -1899,6 +2013,8 @@ export function buildBurstAlignmentPlan({
       extractPatchFn,
       extractPatchesBatchFn,
       refPatchCache,
+      preExtractedMovPatches: preExtractedByFrame.get(i) || null,
+      precomputedPatchPlan: job.patchPlan,
     });
 
     const residual = nativeAlign.residual ?? 99;
@@ -2150,6 +2266,7 @@ export function alignBitmapBurst({
   const metrics = [];
   let bestSharpness = -1;
   let refRgba = null;
+  let refLuma = null;
 
   const batchedRgbas =
     hasGpuSampler && typeof gpuSession.downsampleAllRgba === 'function'
@@ -2178,6 +2295,7 @@ export function alignBitmapBurst({
     if (frameMetrics.sharpness > bestSharpness) {
       bestSharpness = frameMetrics.sharpness;
       refRgba = rgba;
+      refLuma = luma;
     }
   }
   if (medCanvas) {
@@ -2186,8 +2304,9 @@ export function alignBitmapBurst({
   }
 
   // Analyze only the sharpest reference frame once (reused for both noise padding and Pro ISP developProfile)
-  const sceneStats = analyzeRgbaScene(refRgba, medW, medH);
+  const sceneStats = analyzeRgbaScene(refRgba, medW, medH, { precomputedLuma: refLuma });
   refRgba = null;
+  refLuma = null;
 
   let patchCanvas = null;
   let patchCtx = null;

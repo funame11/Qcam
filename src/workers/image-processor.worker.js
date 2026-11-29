@@ -366,12 +366,11 @@ async function encodeWorkerOutput({
   nativeAvif = null,
   webCodecsAv1 = null,
   deferWasmAvif = false,
+  packRgb24 = false,
 }) {
   if (format === 'jpeg') {
     const blob = await canvasToEncodedBlob(canvas, JPEG_MIME_TYPE, jpegQuality);
-    if (webgl) {
-      webgl.releaseWorkingBuffers();
-    } else if (canvas) {
+    if (!webgl && canvas) {
       canvas.width = 1;
       canvas.height = 1;
     }
@@ -390,9 +389,7 @@ async function encodeWorkerOutput({
     if (blob && blob.type === AVIF_MIME_TYPE && blob.size >= 16) {
       const header = await blob.slice(0, 64).arrayBuffer();
       if (isValidAvifBytes(header)) {
-        if (webgl) {
-          webgl.releaseWorkingBuffers();
-        } else if (canvas) {
+        if (!webgl && canvas) {
           canvas.width = 1;
           canvas.height = 1;
         }
@@ -413,9 +410,7 @@ async function encodeWorkerOutput({
       quality: avifQuality,
     });
     if (wcBlob) {
-      if (webgl) {
-        webgl.releaseWorkingBuffers();
-      } else {
+      if (!webgl) {
         canvas.width = 1;
         canvas.height = 1;
       }
@@ -436,9 +431,10 @@ async function encodeWorkerOutput({
     rgbaPixels = read.data;
     width = read.width;
     height = read.height;
-    // Free intermediate WebGL textures/FBOs before WASM AVIF or RGB24 handoff
-    webgl.releaseWorkingBuffers();
+    // Free intermediate WebGL FBOs immediately before in-worker WASM AVIF allocation;
+    // when handing off to the dedicated AVIF coordinator, let the 6s idle FBO cache stay warm.
     if (!deferWasmAvif) {
+      webgl.releaseWorkingBuffers();
       webgl.canvas.width = 1;
       webgl.canvas.height = 1;
     }
@@ -454,13 +450,24 @@ async function encodeWorkerOutput({
   }
 
   if (deferWasmAvif) {
-    // Losslessly pack opaque RGBA8 -> RGB24 (25% smaller RAM) and hand off to dedicated AVIF encoder pool
-    // so this GPU/WebGL worker immediately starts developing the next rapid-fire shot!
-    const rgb24 = packRgbaToRgb24(rgbaPixels);
+    if (packRgb24) {
+      // Under rapid-fire queue pressure, pack RGBA8 -> RGB24 (25% less staged RAM).
+      const rgb24 = packRgbaToRgb24(rgbaPixels);
+      return {
+        needsAvifEncode: true,
+        pixelBuffer: rgb24.buffer,
+        channels: 3,
+        width,
+        height,
+        avifQuality,
+        engineBase,
+      };
+    }
+    // Normal low-latency shot: transfer RGBA8 zero-copy (saves ~300ms of RGB24 pack + unpack!).
     return {
       needsAvifEncode: true,
-      pixelBuffer: rgb24.buffer,
-      channels: 3,
+      pixelBuffer: rgbaPixels.buffer,
+      channels: 4,
       width,
       height,
       avifQuality,
@@ -487,6 +494,17 @@ async function encodeWorkerOutput({
 
 let webglWarmupTimerId = null;
 let hasStartedProcessJob = false;
+let activeStreamBurst = null;
+
+function disposeActiveStreamBurst() {
+  if (!activeStreamBurst) return;
+  try {
+    activeStreamBurst.session?.dispose?.();
+  } catch {
+    // ignore
+  }
+  activeStreamBurst = null;
+}
 
 self.addEventListener('message', async (event) => {
   const msg = event.data;
@@ -579,6 +597,52 @@ self.addEventListener('message', async (event) => {
     return;
   }
 
+  if (msg.type === 'abort-stream-burst') {
+    if (!msg.burstId || activeStreamBurst?.burstId === msg.burstId) {
+      disposeActiveStreamBurst();
+    }
+    return;
+  }
+
+  if (msg.type === 'stream-burst-frame') {
+    const { burstId, frame } = msg;
+    if (!frame) return;
+    try {
+      const webgl = getWebGLProcessor();
+      if (
+        !webgl ||
+        frame.width <= 0 ||
+        frame.height <= 0 ||
+        frame.width > webgl.maxTextureSize ||
+        frame.height > webgl.maxTextureSize
+      ) {
+        return;
+      }
+      if (!activeStreamBurst || activeStreamBurst.burstId !== burstId) {
+        disposeActiveStreamBurst();
+        activeStreamBurst = {
+          burstId,
+          session: webgl.createFrameTextureSession([]),
+          srcW: frame.width,
+          srcH: frame.height,
+        };
+      }
+      if (frame.width === activeStreamBurst.srcW && frame.height === activeStreamBurst.srcH) {
+        activeStreamBurst.session.addFrame(frame);
+        webgl.gl.flush();
+      }
+    } catch {
+      disposeActiveStreamBurst();
+    } finally {
+      try {
+        frame.close?.();
+      } catch {
+        // ignore
+      }
+    }
+    return;
+  }
+
   if (msg.type !== 'process') return;
   hasStartedProcessJob = true;
   if (webglWarmupTimerId !== null) {
@@ -590,6 +654,7 @@ self.addEventListener('message', async (event) => {
     id,
     mode = 'hq',
     frames = [],
+    streamBurstId = null,
     aspectRatio = '4:3',
     softwareZoom = 1,
     mirrorX = false,
@@ -599,6 +664,7 @@ self.addEventListener('message', async (event) => {
     jpegQuality = DEFAULT_JPEG_QUALITY,
     avifQuality = AVIF_DEFAULT_OPTIONS.quality,
     deferWasmAvif = false,
+    packRgb24 = false,
   } = msg;
   const outputFormat = resolveOutputFormat(msg.outputFormat);
   const stabilizationMode = normalizeStabilizationMode(msg.stabilizationMode);
@@ -609,13 +675,46 @@ self.addEventListener('message', async (event) => {
   let gpuSession = null;
 
   try {
-    if (!frames.length) {
+    const webgl = getWebGLProcessor();
+    let streamedCount = 0;
+    let srcW = 0;
+    let srcH = 0;
+
+    if (
+      streamBurstId &&
+      activeStreamBurst &&
+      activeStreamBurst.burstId === streamBurstId &&
+      webgl
+    ) {
+      gpuSession = activeStreamBurst.session;
+      srcW = activeStreamBurst.srcW;
+      srcH = activeStreamBurst.srcH;
+      activeStreamBurst = null;
+      // Append any final frame(s) sent along with commit
+      for (const f of frames) {
+        if (f && f.width === srcW && f.height === srcH) {
+          gpuSession.addFrame(f);
+        }
+      }
+      releaseFrames(frames);
+      streamedCount = gpuSession.getFrameCount();
+    } else if (activeStreamBurst) {
+      disposeActiveStreamBurst();
+    }
+
+    if (streamedCount === 0 && !frames.length) {
       throw new Error('No frames provided to image processor worker');
     }
 
-    const srcW = frames[0].width;
-    const srcH = frames[0].height;
-    const webgl = getWebGLProcessor();
+    const effectiveFrames =
+      streamedCount > 0
+        ? Array.from({ length: streamedCount }, () => ({ width: srcW, height: srcH }))
+        : frames;
+    if (streamedCount === 0) {
+      srcW = frames[0].width;
+      srcH = frames[0].height;
+    }
+
     const nativeAvif =
       outputFormat === 'avif' ? await supportsNativeCanvasAvif().catch(() => false) : false;
     const webCodecsAv1 =
@@ -642,11 +741,11 @@ self.addEventListener('message', async (event) => {
         : mpDim;
     fallbackMaxDim = maxDim;
 
-    let workingFrames = frames;
+    let workingFrames = effectiveFrames;
     let alignmentPlan = null;
     let stabilizationInfo = null;
 
-    if (webgl && srcW <= webgl.maxTextureSize && srcH <= webgl.maxTextureSize) {
+    if (!gpuSession && webgl && srcW <= webgl.maxTextureSize && srcH <= webgl.maxTextureSize) {
       try {
         const sessionFrames = mode === 'hq' ? frames : [frames[0]];
         gpuSession = webgl.createFrameTextureSession(sessionFrames);
@@ -657,7 +756,7 @@ self.addEventListener('message', async (event) => {
 
     if (typeof OffscreenCanvas === 'function' || gpuSession) {
       alignmentPlan = alignBitmapBurst({
-        frames,
+        frames: effectiveFrames,
         stabilizationMode,
         colorProfile,
         createCanvas:
@@ -665,19 +764,25 @@ self.addEventListener('message', async (event) => {
         maxFrames: mode === 'hq' ? 4 : 1,
         gpuSession,
       });
-      workingFrames = alignmentPlan.selectedIndices.map((idx) => frames[idx]);
-      const adoptedSet = new Set(alignmentPlan.selectedIndices);
-      for (let i = 0; i < frames.length; i++) {
-        if (!adoptedSet.has(i)) {
-          try {
-            frames[i]?.close?.();
-          } catch {
-            // already closed
+      workingFrames = alignmentPlan.selectedIndices.map((idx) => effectiveFrames[idx]);
+      if (streamedCount === 0) {
+        const adoptedSet = new Set(alignmentPlan.selectedIndices);
+        for (let i = 0; i < frames.length; i++) {
+          if (!adoptedSet.has(i)) {
+            try {
+              frames[i]?.close?.();
+            } catch {
+              // already closed
+            }
           }
         }
       }
-      if (mode === 'hq' && frames.length > 1) {
-        stabilizationInfo = summarizeAlignmentPlan(alignmentPlan, frames.length, stabilizationMode);
+      if (mode === 'hq' && effectiveFrames.length > 1) {
+        stabilizationInfo = summarizeAlignmentPlan(
+          alignmentPlan,
+          effectiveFrames.length,
+          stabilizationMode
+        );
       }
     }
 
@@ -784,6 +889,7 @@ self.addEventListener('message', async (event) => {
         nativeAvif,
         webCodecsAv1,
         deferWasmAvif,
+        packRgb24,
       });
 
       if (encoded.needsAvifEncode && encoded.pixelBuffer) {
@@ -793,7 +899,7 @@ self.addEventListener('message', async (event) => {
             ok: true,
             needsAvifEncode: true,
             pixelBuffer: encoded.pixelBuffer,
-            channels: encoded.channels || 3,
+            channels: encoded.channels || 4,
             width: crop.outWidth,
             height: crop.outHeight,
             avifQuality,
@@ -868,6 +974,7 @@ self.addEventListener('message', async (event) => {
         nativeAvif,
         webCodecsAv1,
         deferWasmAvif,
+        packRgb24,
       });
       if (encoded.needsAvifEncode && encoded.pixelBuffer) {
         self.postMessage(
@@ -876,7 +983,7 @@ self.addEventListener('message', async (event) => {
             ok: true,
             needsAvifEncode: true,
             pixelBuffer: encoded.pixelBuffer,
-            channels: encoded.channels || 3,
+            channels: encoded.channels || 4,
             width: crop.outWidth,
             height: crop.outHeight,
             avifQuality,

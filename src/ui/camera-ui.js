@@ -151,6 +151,14 @@ export class CameraUI {
     });
 
     this.els.btnRetryCamera.addEventListener('click', () => this.handlers.onRetryCamera());
+    this.els.btnShutter.addEventListener('pointerdown', (e) => {
+      if (e.button === 0 || e.pointerType !== 'mouse') {
+        this.handlers.onShutterPreCaptureStart?.();
+      }
+    });
+    this.els.btnShutter.addEventListener('pointercancel', () => {
+      this.handlers.onShutterPreCaptureCancel?.();
+    });
     this.els.btnShutter.addEventListener('click', () => this.handlers.onShutterClick());
     this.els.btnSwitchCamera.addEventListener('click', () => this.handlers.onSwitchCamera());
     this.els.btnGallery.addEventListener('click', () => this.handlers.onOpenGallery());

@@ -108,10 +108,17 @@ export class ImagePipeline {
     if (typeof MessageChannel !== 'function') return;
     const hwCores =
       typeof navigator !== 'undefined' && Number.isFinite(navigator.hardwareConcurrency)
-        ? navigator.hardwareConcurrency
+        ? Math.floor(navigator.hardwareConcurrency)
         : 2;
-    const maxWorkers = this.platform.isIOS ? 4 : 6;
-    const extraCount = Math.max(0, Math.min(maxWorkers, Math.floor(hwCores)) - 1);
+    // Safari on 6-core iPhones clamps hardwareConcurrency to 4; with finer work-stealing tiles
+    // each worker uses ~3x less RAM so 6 auxiliary workers saturate both P-cores and E-cores
+    // while keeping the coordinator non-blocking for zero-stall work-stealing dispatch.
+    const effectiveCores = this.platform.isIOS && hwCores >= 4 ? Math.max(6, hwCores) : hwCores;
+    const maxWorkers = 6;
+    const extraCount =
+      effectiveCores >= 4
+        ? Math.min(maxWorkers, effectiveCores)
+        : Math.max(0, effectiveCores - 1);
     for (let i = 0; i < extraCount; i++) {
       try {
         const portId = i + 1;
@@ -375,12 +382,11 @@ export class ImagePipeline {
     nativeAvif = null,
     webCodecsAv1 = null,
     allowDeferredAvif = false,
+    packRgb24 = false,
   }) {
     if (format === 'jpeg') {
       const blob = await canvasToEncodedBlob(canvas, JPEG_MIME_TYPE, jpegQuality);
-      if (webgl) {
-        webgl.releaseWorkingBuffers();
-      } else if (canvas) {
+      if (!webgl && canvas) {
         canvas.width = 1;
         canvas.height = 1;
       }
@@ -401,9 +407,7 @@ export class ImagePipeline {
       if (blob && blob.type === AVIF_MIME_TYPE && blob.size >= 16) {
         const header = await blob.slice(0, 64).arrayBuffer();
         if (isValidAvifBytes(header)) {
-          if (webgl) {
-            webgl.releaseWorkingBuffers();
-          } else if (canvas) {
+          if (!webgl && canvas) {
             canvas.width = 1;
             canvas.height = 1;
           }
@@ -424,9 +428,7 @@ export class ImagePipeline {
     if (canWebCodecs && canvas && (!webgl || !webgl._lastOutputFlippedY)) {
       const blob = await encodeAvifWithWebCodecs(canvas, width, height, { quality: avifQuality });
       if (blob && blob.size >= 32) {
-        if (webgl) {
-          webgl.releaseWorkingBuffers();
-        } else {
+        if (!webgl) {
           canvas.width = 1;
           canvas.height = 1;
         }
@@ -444,8 +446,8 @@ export class ImagePipeline {
     let rgbaPixels;
     if (webgl) {
       rgbaPixels = webgl.readRgbaTopDown().data;
-      webgl.releaseWorkingBuffers();
       if (!allowDeferredAvif) {
+        webgl.releaseWorkingBuffers();
         webgl.canvas.width = 1;
         webgl.canvas.height = 1;
       }
@@ -461,11 +463,22 @@ export class ImagePipeline {
     }
 
     if (allowDeferredAvif && this.avifCoordinator) {
-      const rgb24 = packRgbaToRgb24(rgbaPixels);
+      if (packRgb24) {
+        const rgb24 = packRgbaToRgb24(rgbaPixels);
+        return {
+          needsAvifEncode: true,
+          pixelBuffer: rgb24.buffer,
+          channels: 3,
+          width,
+          height,
+          avifQuality,
+          engineBase,
+        };
+      }
       return {
         needsAvifEncode: true,
-        pixelBuffer: rgb24.buffer,
-        channels: 3,
+        pixelBuffer: rgbaPixels.buffer,
+        channels: 4,
         width,
         height,
         avifQuality,
@@ -483,6 +496,42 @@ export class ImagePipeline {
   }
 
   /**
+   * Whether the Worker supports incremental GPU texture streaming during burst capture.
+   */
+  canStreamBurst(width = 0, height = 0) {
+    if (!this.worker || !this.platform.supportsOffscreenCanvas || !this.platform.supportsOffscreenWebGL) {
+      return false;
+    }
+    if (width > this.maxTextureSize || height > this.maxTextureSize) {
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * Stream an already-captured burst frame directly to the GPU worker while the camera waits
+   * for the next video frame, overlapping GPU texture upload with burst acquisition.
+   */
+  streamBurstFrame(burstId, frame) {
+    if (!this.worker || !frame || !burstId) return false;
+    try {
+      this.worker.postMessage({ type: 'stream-burst-frame', burstId, frame }, [frame]);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  abortStreamBurst(burstId = null) {
+    if (!this.worker) return;
+    try {
+      this.worker.postMessage({ type: 'abort-stream-burst', burstId });
+    } catch {
+      // ignore
+    }
+  }
+
+  /**
    * Process captured frame(s) and return encoded AVIF (default) or JPEG Blob + metadata.
    * When `allowDeferredAvif: true` and WASM AVIF fallback runs with a dedicated AVIF coordinator,
    * returns `{ needsAvifEncode: true, pixelBuffer, ... }` right after GPU development so the caller
@@ -491,6 +540,7 @@ export class ImagePipeline {
   async process({
     mode = 'hq',
     frames = [],
+    streamBurstId = null,
     aspectRatio = '4:3',
     softwareZoom = 1,
     mirrorX = false,
@@ -503,13 +553,14 @@ export class ImagePipeline {
     jpegQuality = JPEG_QUALITY,
     avifQuality = AVIF_DEFAULT_OPTIONS.quality,
     allowDeferredAvif = false,
+    packRgb24 = false,
   }) {
     const startTs = performance.now();
     const format = resolveOutputFormat(outputFormat);
     const safeStabMode = normalizeStabilizationMode(stabilizationMode);
     const safeColorProfile = normalizeColorProfile(colorProfile);
 
-    if (!frames.length) {
+    if (!frames.length && !streamBurstId) {
       throw new Error('処理するフレームがありません。');
     }
 
@@ -528,6 +579,7 @@ export class ImagePipeline {
               type: 'process',
               mode,
               frames,
+              streamBurstId,
               aspectRatio,
               softwareZoom,
               mirrorX,
@@ -540,6 +592,7 @@ export class ImagePipeline {
               jpegQuality,
               avifQuality,
               deferWasmAvif,
+              packRgb24,
             },
             frames
           );
@@ -562,7 +615,7 @@ export class ImagePipeline {
           const deferred = {
             needsAvifEncode: true,
             pixelBuffer: result.pixelBuffer,
-            channels: result.channels || 3,
+            channels: result.channels || 4,
             width: result.width,
             height: result.height,
             avifQuality: result.avifQuality || avifQuality,
@@ -598,6 +651,7 @@ export class ImagePipeline {
               preCropped: true,
               enginePrefix: result.engine,
               allowDeferredAvif,
+              packRgb24,
             });
             if (out.needsAvifEncode) {
               return {
@@ -640,6 +694,7 @@ export class ImagePipeline {
         avifQuality,
         preCropped: false,
         allowDeferredAvif,
+        packRgb24,
       });
       if (out.needsAvifEncode) {
         return {
@@ -681,6 +736,7 @@ export class ImagePipeline {
     preCropped,
     enginePrefix,
     allowDeferredAvif = false,
+    packRgb24 = false,
   }) {
     const safeStabMode = normalizeStabilizationMode(stabilizationMode);
     const safeColorProfile = normalizeColorProfile(colorProfile);
@@ -890,6 +946,7 @@ export class ImagePipeline {
           nativeAvif,
           webCodecsAv1,
           allowDeferredAvif,
+          packRgb24,
         });
 
         return {
@@ -946,6 +1003,7 @@ export class ImagePipeline {
       nativeAvif,
       webCodecsAv1,
       allowDeferredAvif,
+      packRgb24,
     });
     return {
       ...encoded,
