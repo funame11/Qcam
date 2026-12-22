@@ -2,7 +2,7 @@
 
 ブラウザ標準の Web API（`getUserMedia` / `ImageCapture` / WebGL / Web Worker）のみで動作し、ネイティブアプリのインストール不要で使える **無音・高画質 Web カメラ PWA** です。
 
-- **公開 URL（GitHub Pages）**: https://makomo-oss.github.io/Qcam/
+- **公開 URL（GitHub Pages）**: https://funame11.github.io/Qcam/
 
 ## 主な機能
 
